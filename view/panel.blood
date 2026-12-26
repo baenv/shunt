@@ -1,0 +1,239 @@
+/// The panel beside a repo: one worktree and what can be done with it, or a question.
+namespace shunt.view
+
+fn panel(mut v: ui.View<Msg>, s: State, r: Heart, g: Sheet, p: Look) {
+    let x = g.w - g.pw
+    put(mut v, "panel", x, 0.0, g.pw, g.h) { mut v =>
+        v.rect("ground", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.ground) }) })
+        if !g.solo { block(mut v, "edge", 0.0, 0.0, 1.0, g.h, p.line, .None) }
+        if s.ask is .Sweep { trees } { sweep(mut v, r, trees, g, p) } else if s.open() is .Some(k) { one(mut v, s, r, r.trees[k], g, p) }
+    }
+}
+
+/// The two buttons that end a question stay at the foot, whatever is above them. Returns where they begin.
+priv fn ends(mut v: ui.View<Msg>, keep: str, go: str, kind: Kind, g: Sheet, p: Look) -> f32 {
+    let (l, right): (f32, f32) = (28.0, g.pw - 28.0)
+    let (kw, gw) = (button_wide(keep, ""), button_wide(go, ""))
+    let one = kw + gw + 24.0 <= right - l
+    let y = g.h - 60.0 - (if one { 48.0 } else { 106.0 })
+    block(mut v, "ends", l - 12.0, y - 14.0, right - l + 24.0, g.h - y + 14.0, p.ground, .None)
+    rule(mut v, "endsline", l, y - 14.0, right - l, p)
+    let _ = button(mut v, "keep", keep, l, y, .Plain, "", .Keep, p)
+    let _ = button(mut v, "sure", go, right - gw, if one { y } else { y + 58.0 }, kind, "", .Sure, p)
+    y - 14.0
+}
+
+priv fn sweep(mut v: ui.View<Msg>, r: Heart, trees: Vec<Tree>, g: Sheet, p: Look) {
+    let (l, right): (f32, f32) = (28.0, g.pw - 28.0)
+    say(mut v, "h", "remove what can go", l, 40.0, 13.0, TEXT, p.dim)
+    let y = para(mut v, "say", "these hold nothing that isn't in ${r.into}.", l, 78.0, right - l, 16.0, BOLD, p.text)
+    y = para(mut v, "more", "shunt looks at each again before it goes, and keeps it if there is work by then. the branches go too.", l, y - 2.0, right - l, 13.0, TEXT, p.dim) + 14.0
+    let sum: u64 = 0
+    let known = true
+    for t in trees { if t.own is .Some(b) { sum += b } else { known = false } }
+    let go = "remove ${trees.len()}${if known { ", ${space(sum)} back" } else { "" }}"
+    let foot = ends(mut v, "keep them [esc]", go, .Plain, g, p) - 34.0
+    let k: u64 = 0
+    for t in trees {
+        let lines = name_lines(t.name(), room(right - l - 110.0, 14.0))
+        if y + lines.len().to_f32() * 19.0 + 20.0 > foot { break }
+        drop(mut v, "d$k", l + 10.0, y + 6.0, Drop { lit: false, dots: 6.0, pitch: 1.68 }, p)
+        say_to(mut v, "o$k", space_or(t.own, ""), right, y + 4.0, 13.0, TEXT, p.dim)
+        for q in 0..lines.len() { say(mut v, "n$k.$q", lines[q], l + 34.0, y + 4.0, 14.0, TEXT, p.body); y += 19.0 }
+        say(mut v, "c$k", clip("last: ${t.subject}", room(right - l - 34.0, 12.0)), l + 34.0, y + 3.0, 12.0, TEXT, p.dim)
+        y += 34.0
+        k += 1
+    }
+    if k < trees.len() { say(mut v, "rest", "${trees.len() - k} more below: ${clip(std.text.join([t.name() for t in trees[k..trees.len()]], ", "), room(right - l - 150.0, 12.0))}", l + 34.0, foot + 18.0, 12.0, TEXT, p.dim) }
+}
+
+/// What a worktree has that main doesn't, what follows from that, and whether it can be merged.
+priv fn words(t: Tree, into: str, stays: Option<str>) -> (str, str, bool) {
+    let only = count(t.only, "ignored file is", "ignored files are")
+    if stays is .Some(why) { return ("merged into $into. the worktree is still here.", if t.only > 0 { "it stays because $only only here." } else { "it stays: $why" }, false) }
+    if t.dirty > 0 { return ("merge needs a commit first.", "${count(t.dirty, "file here isn't", "files here aren't")} committed.", false) }
+    if t.branch.is_empty() {
+        if t.alone == 0 { return ("no branch here.", "$into has everything in it, or another branch does.", false) }
+        return ("no branch holds ${if t.alone == 1 { "this commit" } else { "these ${t.alone} commits" }}.", "removing the worktree loses them. to keep them, make a branch here: git switch -c NAME", false)
+    }
+    if t.landed { return ("$into has its changes.", "there is nothing to merge.", false) }
+    if t.ahead > 0 {
+        let more = if !t.busy.is_empty() { "merge brings them in. the worktree stays." } else if t.only > 0 { "merge brings them in. the worktree stays, as $only only here." } else { "merge brings them in, then removes the worktree." }
+        if t.alone == 0 { more.push(" another branch has them too.") }
+        if !t.goes { more.push(" the branch stays, as shunt didn't make it.") }
+        return ("${count(t.ahead, "commit", "commits")} that $into doesn't have.", more, true)
+    }
+    if t.only > 0 { return ("$only only here.", "there are no commits to merge.", false) }
+    if !t.busy.is_empty() { return ("$into has everything in it.", "the worktree stays.", false) }
+    match t.why {
+        .New => ("no commits of its own yet.", "somebody may be about to start in it.", false)
+        .CanGo => ("$into has everything in it.", "removing it loses nothing.", false)
+        _ => ("$into has everything in it.", "shunt didn't make its branch, so it can't tell if it's finished, and leaves it to you.", false)
+    }
+}
+
+priv fn one(mut v: ui.View<Msg>, s: State, r: Heart, now: Tree, g: Sheet, p: Look) {
+    let (l, right): (f32, f32) = (28.0, g.pw - 28.0)
+    let w = right - l
+    let short = g.h < 620.0
+    let into = clip_mid(r.into, 24)
+    // An open question goes on about what it showed.
+    let t = if s.ask is .Lose { tree, .. } { tree.clone() } else { now.clone() }
+    let asks = s.ask is .Lose { .. } | .Plain
+    say(mut v, "of", clip("worktree of ${r.name}", room(w - 100.0, 13.0)), l, 40.0, 13.0, TEXT, p.dim)
+    let shut = if asks || s.talking && !s.jobs.is_empty() { "close" } else { "close [esc]" }
+    link(mut v, "shut", shut, right - wide(shut, 13.0, TEXT), 40.0, 13.0, p.body, .Pick(t.path.clone()), p)
+    let y: f32 = if short { 78.0 } else { 92.0 }
+    drop(mut v, "drop", l + 24.0, y + 8.0, Drop { lit: t.holds(), dots: if t.holds() { 10.0 } else { 7.0 }, pitch: 2.62 }, p)
+    let k: u64 = 0
+    for q in name_lines(t.name(), room(w - 66.0, 19.0)) { say(mut v, "name$k", q, l + 66.0, y, 19.0, TEXT, p.text); y += 25.0; k += 1 }
+    y -= 12.0
+    if t.dirty > 0 { stamp(mut v, "sign", "${t.dirty} uncommitted", l + 66.0, y, p.amber, p) }
+    else if t.holds() { stamp(mut v, "sign", "holds work", l + 66.0, y, p.stamp, p) }
+    else { say(mut v, "sign", if t.can_go() { "can go${if t.own is .Some(b) { ", ${space(b)} comes back" } else { "" }}" } else if t.why is .Unmerged { "not in $into" } else { mark(t) }, l + 66.0, y + 14.0, 13.0, TEXT, p.dim) }
+    y += if short { 48.0 } else { 58.0 }
+    let foot = g.h - 44.0
+    let end: f32 = 0.0
+    if s.ask is .Lose { tree, changed, .. } { lose(mut v, tree, changed, y, g, p) }
+    else if s.ask is .Plain {
+        let _ = ends(mut v, "keep it [esc]", "remove", .Plain, g, p)
+        let _ = para(mut v, "ask", if t.alone > 0 { "remove the folder? its branch keeps the ${count(t.alone, "commit", "commits")}." } else { "remove it? nothing would be lost." }, l, y + 14.0, w, 14.0, BOLD, p.text)
+    } else { end = body(mut v, s, t, into, y, g, p) }
+    // In a low window the buttons need this room more.
+    if end > foot - 8.0 { return }
+    rule(mut v, "footline", l, foot, w, p)
+    say(mut v, "path", clip_mid(s.tilde(t.path), room(w, 12.0)), l, g.h - 20.0, 12.0, TEXT, p.dim)
+}
+
+/// Returns where it ends.
+priv fn body(mut v: ui.View<Msg>, s: State, t: Tree, into: str, from: f32, g: Sheet, p: Look) -> f32 {
+    let (l, right): (f32, f32) = (28.0, g.pw - 28.0)
+    let w = right - l
+    let short = g.h < 620.0
+    let two = g.pw > 600.0
+    let half = if two { w * 0.5 - 14.0 } else { w }
+    let work = s.work(t.path)
+    let stays: Option<str> = if s.merged is .Some(m) { if m.0 == t.path { .Some(m.1.clone()) } else { .None } } else { .None }
+    let (head, more, merges) = words(t, into, stays)
+    if !t.busy.is_empty() && stays is .None { more.push(" ${t.busy}.") }
+    if t.behind > 0 && stays is .None { more = "$more it is ${t.behind} behind $into." }
+    let y = para(mut v, "say", head, l, from, w, 14.0, BOLD, p.text)
+    // Why it was refused matters more, where there isn't room for both.
+    if !(short && !s.no.is_empty()) { y = para(mut v, "more", more, l, y - 1.0, w, 13.0, TEXT, p.dim) }
+    y += 4.0
+    if !s.no.is_empty() {
+        let lines: Vec<str> = []
+        for q in 1..s.no.len() { for part in wrap(s.no[q], room(w - 28.0, 12.0)) { lines.push(part.clone()) } }
+        // A command is of no use when a part of it is missing.
+        let most: u64 = if s.by_hand() is .Some(_) { if short { 7 } else { 12 } } else if short { 3 } else { 6 }
+        let shown = std.num.min(lines.len(), most)
+        let heads = wrap(s.no[0], room(w - 28.0, 13.0))
+        let h = 22.0 + heads.len().to_f32() * 19.0 + shown.to_f32() * 19.0
+        block(mut v, "no", l, y - 6.0, w, h, p.ground, .Some(p.amber))
+        let at = y + 18.0
+        for q in 0..heads.len() { say(mut v, "noh$q", heads[q], l + 14.0, at, 13.0, BOLD, p.amber); at += 19.0 }
+        for q in 0..shown { say(mut v, "no$q", if q + 1 == most && lines.len() > most { "${lines.len() + 1 - most} more" } else { lines[q].clone() }, l + 14.0, at + 2.0, 12.0, TEXT, p.body); at += 19.0 }
+        y += h + 8.0
+        merges = merges && !s.fix
+    }
+    if s.fix && work.is_empty() { y = para(mut v, "how", "resolve has Claude look at what is in the way. $into changes only when you press commit or merge.", l, y + 10.0, w, 12.0, TEXT, p.dim) - 4.0 }
+    // Claude works on a copy, so the worktree can be looked at meanwhile.
+    let kind: Kind = if work.is_empty() || work == "resolving" { .Plain } else { .Off }
+    let first: Kind = if s.leads() { .Plain } else { .Main }
+    if !work.is_empty() { say(mut v, "busy", if work == "merging" { "merging. git hooks can take a while." } else if work == "resolving" { "resolving. the answer comes below." } else { "$work." }, l, y + 22.0, 13.0, TEXT, p.red) } else {
+        if s.fix { let _ = button(mut v, "act", "resolve", l, y, first, "", .Resolve, p) }
+        else if t.dirty > 0 && !t.branch.is_empty() { let _ = button(mut v, "act", "commit with Claude", l, y, first, "", .Commit, p) }
+        else if merges { let _ = button(mut v, "act", "merge into $into", l, y, first, "", .Merge, p) }
+        else { let _ = button(mut v, "act", "open Terminal", l, y, if t.holds() { first } else { .Plain }, "", .Terminal, p) }
+        // What shunt won't do, it hands over whole.
+        let (last, ask): (str, Msg) = if s.by_hand() is .Some(_) { ("copy the command", .CopyHand) } else { ("remove", .Remove) }
+        let _ = button(mut v, "remove", last, right - button_wide(last, ""), y, .Plain, "", move ask, p)
+    }
+    y += 42.0
+    let x = l
+    if merges || s.fix || t.dirty > 0 && !t.branch.is_empty() { x += button(mut v, "term", "Terminal", x, y, kind, "", .Terminal, p) + 8.0 }
+    x += button(mut v, "finder", "Finder", x, y, kind, "", .Finder, p) + 8.0
+    x += button(mut v, "copy", "copy path", x, y, kind, "", .CopyPath, p) + 8.0
+    let under = y + TALL
+    // The numbers stand there whole or not at all.
+    if under + 70.0 > s.seen(g.w, v.height()) - 44.0 { return under }
+    y += if short { 70.0 } else { 92.0 }
+    let big: f32 = if short { 28.0 } else { 34.0 }
+    let at = l
+    for (n, name) in [(t.dirty, "uncommitted"), (t.alone, "commits"), (t.only, "ignored")] {
+        say(mut v, "n$name", "$n", at, y, big, COND, if n > 0 { p.text } else { p.faint })
+        say(mut v, "w$name", name, at, y + 20.0, 12.0, TEXT, p.dim)
+        at += std.num.max(wide(name, 12.0, TEXT), wide("$n", big, COND)) + 24.0
+    }
+    say_to(mut v, "own", std.text.replace(space_or(t.own, "..."), " ", ""), right, y, big, COND, p.text)
+    say_to(mut v, "ownw", if t.own is .Some(_) { "comes back" } else { "measuring" }, right, y + 20.0, 12.0, TEXT, p.dim)
+    y += if short { 48.0 } else { 60.0 }
+    let (top, x2) = (y, l)
+    let foot = g.h - 60.0
+    if !t.files.is_empty() { y = names(mut v, "f", "NOT COMMITTED", t.files, t.dirty, 4, l, y, half, foot, p) }
+    if !t.some.is_empty() {
+        if two && !t.files.is_empty() { x2 = l + half + 28.0; y = top }
+        y = names(mut v, "s", "IGNORED BY GIT, ONLY HERE", t.some, t.only, 4, x2, y, half, foot, p)
+    }
+    if y < foot - 66.0 && !(two && !t.files.is_empty()) {
+        say(mut v, "last", "LAST COMMIT", l, y, 16.0, COND, p.text)
+        let end = para(mut v, "subj", clip(t.subject, room(w, 12.5) * 2), l, y + 22.0, w, 12.5, TEXT, p.body)
+        say(mut v, "ago", if t.last > 0 { ago(t.last, s.wall) } else { "no commits yet" }, l, end - 1.0, 12.0, TEXT, p.faint)
+    }
+    under
+}
+
+/// A head and the first few of `items`, of which there are `all`. Returns where the next thing goes.
+priv fn names(mut v: ui.View<Msg>, key: str, head: str, items: Vec<str>, all: u64, most: u64, x: f32, y: f32, w: f32, foot: f32, p: Look) -> f32 {
+    if y + 24.0 > foot { return y }
+    say(mut v, "${key}h", head, x, y, 16.0, COND, p.text)
+    let at = y + 24.0
+    let k: u64 = 0
+    for q in items { if k == most || at + 20.0 > foot { break }; say(mut v, "$key$k", clip_mid(q, room(w, 12.5)), x, at, 12.5, TEXT, p.body); at += 20.0; k += 1 }
+    if all > k && at <= foot + 6.0 { say(mut v, "${key}m", "${all - k} more", x, at, 12.0, TEXT, p.faint); at += 20.0 }
+    at + 14.0
+}
+
+/// The question before work goes for good. It names only what is lost.
+priv fn lose(mut v: ui.View<Msg>, t: Tree, changed: str, from: f32, g: Sheet, p: Look) {
+    let (l, right): (f32, f32) = (28.0, g.pw - 28.0)
+    let w = right - l
+    let gone = t.lost()
+    let parts: Vec<str> = []
+    if t.dirty > 0 { parts.push(count(t.dirty, "file", "files")) }
+    if gone > 0 { parts.push(count(gone, "commit", "commits")) }
+    if t.only > 0 { parts.push("${t.only} ignored") }
+    let foot = ends(mut v, "keep it [esc]", if parts.is_empty() { "remove anyway" } else { "lose ${std.text.join(parts, ", ")}" }, .Lose, g, p)
+    let y = from
+    if !changed.is_empty() {
+        say(mut v, "ch1", "kept. this changed while you looked:", l, y + 6.0, 13.0, BOLD, p.amber)
+        say(mut v, "ch2", clip_mid(changed, room(w, 12.0)), l, y + 25.0, 12.0, TEXT, p.body)
+        y += 46.0
+    }
+    if !t.busy.is_empty() {
+        y = para(mut v, "busy", "${t.busy}.", l, y, w, 14.0, BOLD, p.amber)
+        y = para(mut v, "busy2", "removing takes the folder away and stops nothing that runs there.${if parts.is_empty() { " no work is lost." } else { "" }}", l, y, w, 13.0, TEXT, p.body) + 8.0
+    }
+    if parts.is_empty() { return }
+    y += 8.0
+    let k: u64 = 0
+    for q in name_lines("removing ${t.name()} loses", room(w, 14.0)) { say(mut v, "lose$k", q, l, y, 14.0, BOLD, p.text); y += 20.0; k += 1 }
+    y += 4.0
+    let kinds: Vec<(u64, str, Vec<str>)> = []
+    if t.dirty > 0 { kinds.push((t.dirty, count(t.dirty, "uncommitted file", "uncommitted files"), t.files.clone())) }
+    if gone > 0 { kinds.push((gone, "${count(gone, "commit", "commits")} on no other branch", t.lone.clone())) }
+    if t.only > 0 { kinds.push((t.only, count(t.only, "ignored file", "ignored files"), t.some.clone())) }
+    // Beside one another where there is room, so that all of it can be seen.
+    let two = g.pw > 600.0
+    let cw = if two { w / 3.0 - 30.0 } else { w - 16.0 }
+    let top = y
+    for i in 0..kinds.len() {
+        let x = if two { y = top; l + i.to_f32() * w / 3.0 } else { l }
+        block(mut v, "k$i", x + 1.0, y - 7.0, 5.0, 5.0, p.red, .None)
+        for q in wrap(kinds[i].1, room(cw, 13.0)) { say(mut v, "k$i.${y.to_u64()}", q, x + 16.0, y, 13.0, TEXT, p.text); y += 19.0 }
+        let shown: u64 = 0
+        for q in kinds[i].2 { if shown == 3 || y + 18.0 > foot { break }; say(mut v, "k$i.${y.to_u64()}", clip_mid(q, room(cw, 12.0)), x + 16.0, y, 12.0, TEXT, p.dim); y += 18.0; shown += 1 }
+        if shown > 0 && kinds[i].0 > shown && y <= foot { say(mut v, "k$i.m", "${kinds[i].0 - shown} more", x + 16.0, y, 12.0, TEXT, p.faint); y += 18.0 }
+        y += 5.0
+    }
+}

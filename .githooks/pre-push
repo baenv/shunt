@@ -1,0 +1,8 @@
+#!/bin/sh
+# The last look before it leaves this computer: secrets in all commits, private things in all files, and does it compile.
+command -v gitleaks >/dev/null || { echo "pre-push: gitleaks isn't here, so nothing was checked. brew install gitleaks" >&2; exit 1; }
+gitleaks git --redact --no-banner --log-level warn --verbose || exit 1
+"$(dirname "$0")/guard" all || exit 1
+PATH="$PATH:$HOME/.blood/bin"
+command -v blood >/dev/null || { echo "pre-push: blood isn't here, so the code wasn't checked" >&2; exit 0; }
+blood check --all-errors </dev/null

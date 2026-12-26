@@ -1,0 +1,174 @@
+namespace shunt.app
+
+const HELP: str = "shunt-app: every repo on this computer as a heart, and its worktrees in it
+
+  shunt-app            open the window
+  shunt-app --text     print the repos and their worktrees here instead
+  shunt-app --sample   open the window with made-up repos
+
+It looks below your home folder and keeps no list. It removes a worktree only when you
+press a button, by the same rules as shunt done. What you ask Claude goes to Claude Code,
+with what it reads of that repo. Nothing else is sent anywhere.
+"
+
+shareable extern service Screen { fn sight() -> u32 = "shunt_sight" }
+
+priv fn print(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(text) ?? () }
+
+/// The fonts in the app bundle, or in the source folder when it runs from `out/`.
+priv fn font_dir() -> str needs { std.sys.Process, std.sys.Fs } {
+    let me = std.sys.Process.self_path() ?? return ""
+    let bin = me[0..std.text.rfind(me, "/") ?? 0].clone()
+    for dir in ["$bin/../Resources/fonts", "$bin/../app/fonts"] { if std.sys.Fs.exists(dir) ?? false { return dir.clone() } }
+    ""
+}
+
+priv fn unix_now() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+
+/// The page, and the handle of its mail. Without mail it makes up the answers itself.
+struct Desk { page: shunt.view.State, mail: Option<u64> }
+
+priv fn desk_draw(d: Desk, mut v: ui.View<shunt.view.Msg>) { shunt.view.draw(d.page, mut v) }
+
+priv fn desk_on(mut d: Desk, move msg: shunt.view.Msg, move cmds: ui.Cmds<shunt.view.Msg>) -> ui.Cmds<shunt.view.Msg> {
+    let hears = msg is .Listen | .Frame
+    if msg is .Frame { d.page.keep_time(std.perf.now_ns()) }
+    let Some(mail) = d.mail else {
+        let next = shunt.view.on(mut d.page, move msg, move cmds)
+        for o in std.mem.replace<Vec<shunt.view.Order>>(mut d.page.out, []) { d.page.invent(o) }
+        return move next
+    }
+    if hears {
+        // Nothing while a thread writes: the next time is soon enough.
+        let got = std.hot.try_with_box_mut<Mail, (shunt.view.Sight, bool, u64, str, Vec<shunt.view.News>)>(mail, |mut m: Mail| (m.sight, m.still, m.wall, m.place.clone(), std.mem.replace<Vec<shunt.view.News>>(mut m.news, [])))
+        if got is .Some(g) {
+            d.page.sight = g.0
+            d.page.still = g.1
+            d.page.wall = g.2
+            d.page.place = g.3.clone()
+            for n in g.4 { d.page.hear(n.clone()) }
+        }
+    }
+    let next = shunt.view.on(mut d.page, move msg, move cmds)
+    // While a thread writes they stay in `out`, and go with the next message or frame.
+    if !d.page.out.is_empty() {
+        let sent = std.hot.try_with_box_mut<Mail, bool>(mail, |mut m: Mail| {
+            for o in d.page.out {
+                match o {
+                    .Open(path) => { m.open = .Some(path.clone()); m.fresh = true },
+                    .Shut => { m.open = .None },
+                    .Look => { m.look = true },
+                    .Halt(id) => m.halt(id),
+                    _ => m.orders.push(o.clone()),
+                }
+            }
+            true
+        })
+        if sent is .Some(_) { d.page.out = [] }
+    }
+    move next
+}
+
+/// Looks a few times a second who sees the window, and at the clock, until it closes.
+priv fn glance(mail: u64) needs { Screen, std.sys.Clock } {
+    loop {
+        let n = Screen.sight()
+        let sight: shunt.view.Sight = match n % 4 { 0 => .Front, 1 => .Beside, _ => .Hidden }
+        let now = unix_now()
+        if at_mail<bool>(mail, |mut m: Mail| { m.sight = sight; m.still = n >= 4; m.wall = now; m.place = m.at.clone(); m.stop }) { return }
+        std.sys.Clock.sleep(std.time.millis(150))
+    }
+}
+
+/// Opens the window, on the repos below `home` or on what `page` holds already. 2 when no window opens.
+priv fn window(move page: shunt.view.State, home: Option<str>) -> u8 needs { ui.WindowHost, Screen, shunt.Disk, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let sh = ui.Window.open(1240.0, 800.0, "shunt", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    sh.set_min_size(720.0, 520.0)
+    let fonts = font_dir()
+    for f in shunt.view.FACES { let _ = sh.font(f.0, "$fonts/${f.1}", 0) }
+    let _ = sh.font(shunt.view.FAR, shunt.view.FAR_FILE, 0)
+    let scene = ui.Scene.new<shunt.view.Msg>(1240.0, 800.0)
+    let from = home ?? {
+        let desk = Desk { page: move page, mail: .None }
+        ui.dispatch_with(mut scene, mut desk, .Listen, desk_draw, desk_on)
+        sh.run_with(mut scene, mut desk, 16, desk_draw, desk_on)
+        return 0
+    }
+    let mail = std.hot.box_new_shared<Mail>(Mail { wall: page.wall })
+    let desk = Desk { page: move page, mail: .Some(mail) }
+    scope {
+        let eyes = fork { glance(mail) }
+        let finder = fork { seek(mail, from) }
+        let reader = fork { follow(mail) }
+        let one = fork { hand(mail) }
+        let two = fork { hand(mail) }
+        let three = fork { hand(mail) }
+        let first = fork { voice(mail) }
+        let second = fork { voice(mail) }
+        ui.dispatch_with(mut scene, mut desk, .Listen, desk_draw, desk_on)
+        sh.run_with(mut scene, mut desk, 16, desk_draw, desk_on)
+        at_mail<()>(mail, |mut m: Mail| { m.stop = true })
+        // A copy or a merge that has begun goes on to its end.
+        std.tasks.Task.join_ok(move eyes)
+        std.tasks.Task.join_ok(move finder)
+        std.tasks.Task.join_ok(move reader)
+        std.tasks.Task.join_ok(move one)
+        std.tasks.Task.join_ok(move two)
+        std.tasks.Task.join_ok(move three)
+        std.tasks.Task.join_ok(move first)
+        std.tasks.Task.join_ok(move second)
+    }
+    let _ = std.hot.try_box_drop<Mail>(mail)
+    0
+}
+
+/// The vault in words: repos with worktrees, each with what they hold.
+priv fn report(home: str) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let found: Vec<str> = []
+    let skipped = walk(home) { w => { if w.repo { found.push(w.at.clone()) }; true } }
+    let out = ""
+    let rest: u64 = 0
+    for path in found {
+        if !has_worktrees(path) { rest += 1; continue }
+        match read_repo(path, false) {
+            .Read { trees, into, .. } => {
+                if trees.is_empty() { rest += 1; continue }
+                out.push("${shunt.leaf(path)}  $path\n")
+                for t in trees { out.push("  ${if t.holds() { "holds work " } else if t.can_go() { "can go     " } else { "kept       " }} ${t.name()}${told(t, into)}\n") }
+            },
+            .Broken { why, .. } => out.push("${shunt.leaf(path)}  $path\n  can't be read: ${why.lines().get(0) ?? ""}\n"),
+            _ => (),
+        }
+    }
+    out.push("$rest repos have no worktree.")
+    if skipped > 0 { out.push(" $skipped folders couldn't be read.") }
+    out.push("\n")
+    out
+}
+
+priv fn told(t: shunt.view.Tree, into: str) -> str {
+    let parts: Vec<str> = []
+    if t.dirty > 0 { parts.push("${t.dirty} uncommitted") }
+    if t.alone > 0 { parts.push("${t.alone} commits only here") }
+    if t.only > 0 { parts.push("${t.only} ignored files only here") }
+    if !t.busy.is_empty() { parts.push(t.busy.clone()) }
+    if parts.is_empty() { match t.why { .New => parts.push("no commits yet"), .Unmerged => parts.push("not in $into"), .Unsure => parts.push("shunt can't tell if it's finished"), _ => () } }
+    if parts.is_empty() { "" } else { ": ${std.text.join(parts, ", ")}" }
+}
+
+pub fn main() -> u8 {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host, ui.WindowHost, Screen, shunt.Disk } {
+        let args = std.os.args()
+        let word = if args.is_empty() { "" } else { args[0].clone() }
+        if word == "--help" || word == "-h" { print(HELP); return 0 }
+        if word == "--sample" { return window(shunt.view.sample(unix_now()), .None) }
+        if !word.is_empty() && word != "--text" { std.sys.Stdio.eprintln("shunt-app: unknown option $word. try shunt-app --help"); return 2 }
+        let home = std.sys.Env.var_non_empty("HOME") ?? { std.sys.Stdio.eprintln("shunt-app: HOME isn't set, so it doesn't know where to look"); return 2 }
+        if word == "--text" { print(report(home)); return 0 }
+        let code = window(shunt.view.State { home: home.clone(), wall: unix_now(), welcome: .Some(0) }, .Some(home))
+        if code != 0 { std.sys.Stdio.eprintln("shunt-app: can't open a window. shunt-app --text prints the same here") }
+        code
+    }
+}

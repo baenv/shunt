@@ -1,0 +1,44 @@
+namespace shunt
+
+priv fn fork_of(branch: str, dirty: u64, alone: u64, only: u64, ahead: u64, behind: u64, own: u64) -> ForkFacts {
+    ForkFacts { branch: branch.clone(), path: "/c/app.shunt/$branch", head: "x", ours: true, dirty, alone, only, some: [], ahead, behind, last: 1, subject: "s", own: .Some(own) }
+}
+
+priv fn facts_with(forks: Vec<ForkFacts>) -> Facts { Facts { name: "app", path: "/c/app", branch: "main", head: "x", read: 1, forks: forks.clone() } }
+
+test "ls draws the map: work first, what can go last" {
+    let said = show_forks(facts_with([
+        fork_of("docs-typo", 0, 0, 0, 0, 0, 4_000_000),
+        fork_of("upgrade-deps", 0, 0, 0, 2, 1, 188_000_000),
+        fork_of("fix-login", 0, 1, 3, 1, 1, 96_000_000),
+        fork_of("new-search", 14, 9, 0, 9, 0, 340_000_000),
+    ]), "/c/app.shunt", false)
+    assert said == "♥ app  main  forks in ../app.shunt
+┣━━● new-search    340 MB  14 unsaved, 9 commits only here
+┣━━● fix-login      96 MB  1 commit and 3 ignored files only here, 1 behind
+┊┄┄○ docs-typo       4 MB  can go
+┊┄┄○ upgrade-deps  188 MB  can go, 2 ahead, 1 behind
+ok: 4 forks, 2 can go, 192 MB back
+"
+}
+
+test "ls says how to begin" {
+    assert show_forks(facts_with([]), "/c/app.shunt", false).ends_with("\nno forks yet. make one: cd \"$$(shunt new NAME)\"\n")
+}
+
+test "colour adds only marks" {
+    let one = facts_with([fork_of("a", 1, 1, 0, 1, 1, 1), fork_of("b", 0, 0, 0, 0, 0, 1)])
+    let drawn = show_forks(one, "/c/app.shunt", true)
+    assert drawn.contains("\u{1b}[31m┣━━●\u{1b}[0m a")
+    let bare = drawn.clone()
+    for code in ["31", "33", "2", "0"] { bare = bare.replace("\u{1b}[${code}m", "") }
+    assert bare == show_forks(one, "/c/app.shunt", false)
+}
+
+test "a pale fork that stays gives no bytes back" {
+    let f = fork_of("busy", 0, 0, 0, 0, 0, 90_000_000)
+    f.kept = "sleep (41) is running in it"
+    let text = show_forks(facts_with([f, fork_of("free", 0, 0, 0, 0, 0, 4_000_000)]), "/c/app.shunt", false)
+    assert text.contains("○ busy  90 MB  sleep (41) is running in it")
+    assert text.ends_with("2 forks, 1 can go, 4 MB back\n")
+}

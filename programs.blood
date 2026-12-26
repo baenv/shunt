@@ -1,0 +1,234 @@
+namespace shunt
+
+/// One row for each folder or file a program has open. Its working directory and its own code count too. One more with
+/// no path stands for the program itself, so that its children are known even if nothing of it could be read.
+struct Program { pid: str, parent: str, name: str, path: str }
+/// A program we may not look into, by its command line.
+struct Outsider { pid: str, command: str }
+struct Programs { all: Vec<Program> = [], outside: Vec<Outsider> = [], own: str = "" }
+
+/// lsof can print bytes in octal or hex.
+fn unescape_lsof(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        i += 1
+        if c != 92 || i == s.len() { out.push_byte(c); continue }
+        let next = s.byte(i)
+        let hex = next == 'x'
+        let end = i + 3
+        if end <= s.len() && (hex || next >= '0' && next <= '3') {
+            let j = if hex { i + 1 } else { i }
+            let n: u64 = 0
+            while j < end {
+                let b = s.byte(j)
+                let d = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { 99 }
+                let radix: u64 = if hex { 16 } else { 8 }
+                if d.to_u64() >= radix { break }
+                n = n * radix + d.to_u64()
+                j += 1
+            }
+            if j == end { out.push_byte(n.to_u8()); i = end; continue }
+        }
+        out.push_byte(match next { 'n' => 10, 't' => 9, 'r' => 13, 'b' => 8, 'f' => 12, 'a' => 7, 'v' => 11, _ => next })
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+fn parse_lsof(text: str) -> Vec<Program> {
+    let all: Vec<Program> = []
+    let pid = ""
+    let parent = ""
+    let name = ""
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let value = line[1..line.len()].clone()
+        match line.byte(0) {
+            'p' => { pid = value; parent = ""; name = "" }
+            'R' => parent = value
+            'c' => {
+                name = unescape_lsof(value)
+                if !pid.is_empty() && !parent.is_empty() { all.push(Program { pid: pid.clone(), parent: parent.clone(), name: name.clone(), path: "" }) }
+            }
+            'n' => if value.starts_with("/") && !pid.is_empty() && !parent.is_empty() && !name.is_empty() {
+                all.push(Program { pid: pid.clone(), parent: parent.clone(), name: name.clone(), path: unescape_lsof(value) })
+            }
+            _ => {}
+        }
+    }
+    all
+}
+
+/// Spotlight reads every new file for a moment.
+priv fn is_indexer(name: str) -> bool { ["mds", "mds_stores", "mdworker", "mdworker_shared"].any({ n => n == name }) }
+
+/// `ps -o pid=,uid=,command=`: the programs of anyone but the one who runs `own`.
+fn parse_ps(text: str, own: str) -> Vec<Outsider> {
+    let rows: Vec<(str, str, str)> = []
+    for line in text.lines() {
+        let pid = line.trim()
+        let a = pid.find(" ") ?? continue
+        let uid = pid[a..pid.len()].trim()
+        let b = uid.find(" ") ?? continue
+        rows.push((pid[0..a].clone(), uid[0..b].clone(), uid[b..uid.len()].trim()))
+    }
+    let me = rows.find_index({ r => r.0 == own }) ?? return []
+    [Outsider { pid: r.0.clone(), command: r.2.clone() } for r in rows if r.1 != rows[me].1]
+}
+
+/// Whether a command line names `path` or something in it, and not a longer path that only contains it.
+fn names_path(command: str, path: str) -> bool {
+    let parts = command.split(path)
+    for i in 1..parts.len() {
+        let before = parts[i - 1]
+        let after = parts[i]
+        let words = before.split(" ")
+        // As in `-I/path` and `file:///path`.
+        let starts = !words[words.len() - 1].contains("/") || ["=", ":", ",", "'", "\"", "//"].any({ c => before.ends_with(c) })
+        let ends = after.is_empty() || ["/", " ", ":", ",", "'", "\""].any({ c => after.starts_with(c) })
+        if starts && ends && !(i > 1 && before.is_empty()) { return true }
+    }
+    false
+}
+
+/// VS Code and its kin hold no file of the folder they show. They do hold the state of each open window, and next to
+/// it stands which folder that is, or which file that lists several.
+priv fn add_windows(mut all: Vec<Program>) needs { std.sys.Process, std.sys.Fs } {
+    let found: Vec<Program> = []
+    for p in all {
+        if !p.path.ends_with("/state.vscdb") || !p.path.contains("/workspaceStorage/") { continue }
+        for path in window_folders(small_text("${std.path.parent(p.path) ?? continue}/workspace.json")) {
+            found.push(Program { pid: p.pid.clone(), parent: p.parent.clone(), name: p.name.clone(), path: real_path(path) })
+            if !path.ends_with(".code-workspace") { continue }
+            for folder in listed_folders(small_text(path)) {
+                let at = if folder.starts_with("/") { folder.clone() } else { "${std.path.parent(path) ?? "/"}/$folder" }
+                found.push(Program { pid: p.pid.clone(), parent: p.parent.clone(), name: p.name.clone(), path: real_path(at) })
+            }
+        }
+    }
+    all.append_move(move found)
+}
+
+/// Nothing from what isn't a plain file: reading a pipe would never end.
+priv fn small_text(path: str) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { _ => return "" }
+    if !(st.kind is .File) || st.len > 1_000_000 { return "" }
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+/// The paths in `{"folder": "file:///a%20b"}`.
+fn window_folders(text: str) -> Vec<str> {
+    let parts = text.split("\"file://")
+    // An address has no backslash of its own, so %20 can be read as lsof's \x20.
+    [unescape_lsof(parts[i].split("\"")[0].replace("%", "\\x")) for i in 1..parts.len()]
+}
+
+/// The paths in `{"folders": [{"path": "../a"}]}`. Such a file may hold comments, so it isn't always JSON.
+fn listed_folders(text: str) -> Vec<str> {
+    let parts = text.split("\"path\"")
+    let out = window_folders(text)
+    for i in 1..parts.len() {
+        let words = parts[i].split("\"")
+        if words.len() > 2 && words[0].trim() == ":" { out.push(words[1].clone()) }
+    }
+    out
+}
+
+priv fn proc_programs() -> Vec<Program> needs { std.sys.Fs } {
+    let all: Vec<Program> = []
+    for e in std.sys.Fs.list("/proc") ?? [] {
+        let _ = std.num.parse_u64(e.name) catch { _ => continue }
+        let dir = "/proc/${e.name}"
+        let cwd = std.sys.Fs.read_link("$dir/cwd") catch { _ => continue }
+        let stat = std.sys.Fs.read_text("$dir/stat") catch { _ => continue }
+        // The command can contain spaces and closing parentheses.
+        let tail = stat.split(") ")
+        let last = tail[tail.len() - 1]
+        let fields = last.split(" ")
+        if tail.len() < 2 || fields.len() < 2 { continue }
+        let name = stat[e.name.len() + 2..stat.len() - last.len() - 2].clone()
+        let paths: Vec<str> = [cwd]
+        paths.push(std.sys.Fs.read_link("$dir/exe") ?? "")
+        for fd in std.sys.Fs.list("$dir/fd") ?? [] {
+            paths.push(std.sys.Fs.read_link("$dir/fd/${fd.name}") ?? "")
+        }
+        for path in move paths { if path.starts_with("/") { all.push(Program { pid: e.name.clone(), parent: fields[1].clone(), name: name.clone(), path }) } }
+    }
+    all
+}
+
+fn programs() -> Programs needs { std.sys.Process, std.sys.Fs } {
+    let own = "${std.sys.Process.pid()}"
+    let all = if std.os.target() is .MacOs {
+        let cmd = std.sys.command("env")
+        cmd.args = ["LC_ALL=en_US.UTF-8", "lsof", "-w", "-n", "-P", "+c0", "-FpRcn"]
+        let out = std.sys.Process.run_status(cmd) catch { _ => return Programs {} }
+        parse_lsof(out.stdout)
+    } else { proc_programs() }
+    add_windows(mut all)
+    // What ps can't say is no reason to refuse: a sandbox may forbid it.
+    let ps = std.sys.command("ps")
+    ps.args = ["-axww", "-o", "pid=,uid=,command="]
+    let said = std.sys.Process.run_status(ps) catch { _ => return Programs { all, own } }
+    Programs { all, outside: parse_ps(said.stdout, own), own }
+}
+
+/// On macOS git can compose letters that lsof reads in their on-disk form.
+fn disk_path(path: str) -> str needs { std.sys.Process } {
+    if !(std.os.target() is .MacOs) || std.text.is_ascii(path) { path.clone() } else { real_path(path) }
+}
+
+/// The folder's name on the disk: no links, and its own letters.
+priv fn real_path(path: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/pwd")
+    cmd.args = ["-P"]
+    cmd.cwd = path.clone()
+    let out = std.sys.Process.run_status(cmd) catch { _ => return path.clone() }
+    if out.status != std.sys.Exit.Code(0) || !out.stdout.ends_with("\n") { return path.clone() }
+    out.stdout[0..out.stdout.len() - 1].clone()
+}
+
+fn Programs.in_tree(ps: Programs, path: str, named: bool) -> Vec<str> {
+    let own = ps.all.find_index({ p => p.pid == ps.own }) ?? return ["can't read running programs"]
+    let skip: Vec<str> = [ps.own.clone()]
+    if named {
+        loop {
+            let i = ps.all.find_index({ p => p.pid == skip[skip.len() - 1] }) ?? break
+            let parent = ps.all[i].parent
+            if skip.contains(parent) { break }
+            skip.push(parent.clone())
+        }
+    }
+    // A filter can be several generations below git. Claude is a separate child.
+    // Between fork and exec the child still has our name.
+    let helpers = Set.new<str>()
+    for p in ps.all {
+        if p.parent == ps.own && (p.name == "git" || p.name == "lsof" || p.name == ps.all[own].name) { let _ = helpers.insert(p.pid.clone()) }
+    }
+    loop {
+        let before = helpers.len()
+        for p in ps.all { if helpers.contains(p.parent) { let _ = helpers.insert(p.pid.clone()) } }
+        if helpers.len() == before { break }
+    }
+    let names: Vec<str> = []
+    for p in ps.all {
+        if !is_within(p.path, path) || skip.contains(p.pid) || helpers.contains(p.pid) || is_indexer(p.name) { continue }
+        let name = "${p.name} (${p.pid})"
+        if !names.contains(name) { names.push(name) }
+    }
+    for o in ps.outside {
+        if names_path(o.command, path) && !skip.contains(o.pid) { names.push("${leaf(o.command.split(" ")[0])} (${o.pid})") }
+    }
+    names.sort()
+    names
+}
+
+fn running(names: Vec<str>) -> str {
+    if names.is_empty() || names == ["can't read running programs"] { return std.text.join(names, "") }
+    if names.len() == 1 { return "${names[0]} is running in it" }
+    let more = if names.len() > 3 { " and ${names.len() - 3} more" } else { "" }
+    "${std.text.join(names.slice(0, std.num.min(3, names.len())), ", ")}$more are running in it"
+}

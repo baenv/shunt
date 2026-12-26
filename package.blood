@@ -1,0 +1,7 @@
+/// `shunt`: git worktrees that share their heavy files with the checkout they came from.
+Package {
+    name: "shunt"
+    version: "0.1.0"
+    entry: "shunt.main"
+    ffi: Ffi { symbols: ["getattrlistbulk"] }
+}

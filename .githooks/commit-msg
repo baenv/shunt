@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stops a message with the trailers of a tool.
+exec "$(dirname "$0")/guard" message "$1"

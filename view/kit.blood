@@ -1,0 +1,220 @@
+/// The small parts of a page: words, buttons, boxes. Each is put at a place.
+namespace shunt.view
+
+/// Puts `body` at `(x, y)` in a stack.
+@inline
+fn put(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, body: |mut ui.View<Msg>| -> ()) {
+    // By hand and inline, as Blood 0.0.21 can't pass on a closure that takes one.
+    let g = v.open_row(key, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: std.num.max(x, 0.0), top: std.num.max(y, 0.0) } })
+    let i = v.open_stack("in", ui.Box { w: .Fixed(w), h: .Fixed(h) })
+    body(mut v)
+    v.end(move i)
+    v.end(move g)
+}
+
+/// How wide `words` are.
+fn wide(words: str, size: f32, face: u8) -> f32 {
+    if face != MARK { return cells(words).to_f32() * size * (if face == COND { EM_COND } else { EM }) }
+    let sum: u64 = 0
+    for i in 0..words.len() {
+        sum += match words.byte(i) {
+            'I' | ' ' | '.' | ',' | ':' => 24
+            // The logo.
+            '*' => 63
+            '-' => 31
+            '1' => 33
+            'E' | 'F' | 'L' | 'T' | 'Z' | '/' => 41
+            'M' => 75
+            'W' => 71
+            _ => 50
+        }
+    }
+    sum.to_f32() * size * 0.01
+}
+
+/// SF Mono, which every Mac has. The faces of the app lack most letters of Vietnamese, and those of a line should match.
+pub const FAR: u8 = 20
+pub const FAR_FILE: str = "/System/Library/Fonts/SFNSMono.ttf"
+/// How much smaller it's drawn, so that its characters are as wide as those of the text face.
+const FAR_SIZE: f32 = 0.97
+
+/// Whether `words` has letters that only `FAR` can draw: a horn, or a tone over another mark.
+fn far(words: str) -> bool {
+    for i in 0..words.len() {
+        let b = words.byte(i)
+        if b == 0xE1 && i + 1 < words.len() && words.byte(i + 1) >= 0xB8 && words.byte(i + 1) <= 0xBB { return true }
+        if b == 0xC6 && i + 1 < words.len() && (words.byte(i + 1) == 0xA0 || words.byte(i + 1) == 0xA1 || words.byte(i + 1) == 0xAF || words.byte(i + 1) == 0xB0) { return true }
+    }
+    false
+}
+
+/// The font for `words` in the text face.
+fn text_font(words: str, size: f32) -> ui.Font { if far(words) { ui.Font.sized(size * FAR_SIZE, FAR) } else { ui.Font.sized(size, TEXT) } }
+
+/// `body`, as far as `k` (0..1) faded in.
+fn shown(mut v: ui.View<Msg>, key: str, k: f32, body: |mut ui.View<Msg>| -> ()) {
+    let g = v.open_stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { opacity: ui.clamp01(k), transition: .Snap }) })
+    body(mut v)
+    v.end(move g)
+}
+
+/// One line of type that stands on `y`.
+fn say(mut v: ui.View<Msg>, key: str, words: str, x: f32, y: f32, size: f32, face: u8, ink: ui.Color) {
+    let h = std.f32.floor(size * 1.5)
+    let top = y - h * 0.5 - size * (if face == MARK { 0.4235 } else { 0.3725 })
+    if top < 0.0 || words.is_empty() { return }
+    let st = v.style(ui.Style { font: if (face == TEXT || face == BOLD) && far(words) { text_font(words, size) } else { ui.Font.sized(size, face) }, color: .Some(ink), transition: .Snap })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: std.num.max(x, 0.0), top } }) { mut v =>
+        v.text_box("t", words, .Fixed(wide(words, size, face) + 3.0), .Fixed(h), st)
+    }
+}
+
+/// The same, ending at `x`.
+fn say_to(mut v: ui.View<Msg>, key: str, words: str, x: f32, y: f32, size: f32, face: u8, ink: ui.Color) {
+    say(mut v, key, words, x - wide(words, size, face), y, size, face, ink)
+}
+
+/// The same, with `x` in the middle.
+fn say_mid(mut v: ui.View<Msg>, key: str, words: str, x: f32, y: f32, size: f32, face: u8, ink: ui.Color) {
+    say(mut v, key, words, x - wide(words, size, face) * 0.5, y, size, face, ink)
+}
+
+/// Characters of the text face that fit `w`.
+fn room(w: f32, size: f32) -> u64 { (std.num.max(w, 0.0) / (size * EM) + 0.01).to_u64() }
+
+/// Text of any length in lines that fit `w`, the first standing on `y`. Returns where the next would stand.
+fn para(mut v: ui.View<Msg>, key: str, words: str, x: f32, y: f32, w: f32, size: f32, face: u8, ink: ui.Color) -> f32 {
+    let lead = std.f32.floor(size * 1.6 + 0.5)
+    let at = y
+    let k: u64 = 0
+    for l in wrap(words, std.num.max(room(w, size), 8)) { say(mut v, "$key$k", l, x, at, size, face, ink); at += lead; k += 1 }
+    at
+}
+
+/// `words` with the end cut off when they pass `n` characters.
+fn clip(words: str, n: u64) -> str {
+    if cells(words) <= n { return words.clone() }
+    "${first(words, std.num.max(n, 3) - 2)}…"
+}
+
+/// `words` with the middle cut out when they pass `n` characters. Branch names differ at both ends.
+fn clip_mid(words: str, n: u64) -> str {
+    let all = cells(words)
+    if all <= n || n < 6 { return if all <= n { words.clone() } else { clip(words, n) } }
+    let tail = (n - 2) / 2
+    let start = first(words, all - tail).len()
+    "${first(words, n - 2 - tail)}…${words[start..words.len()]}"
+}
+
+/// The first `n` characters.
+priv fn first(words: str, n: u64) -> str {
+    let k: u64 = 0
+    for i in 0..words.len() {
+        if (words.byte(i) & 0xC0) == 0x80 { continue }
+        if k == n { return words[0..i].clone() }
+        k += 1
+    }
+    words.clone()
+}
+
+/// A name in lines of at most `n` characters, broken after `/`, `-` or a space if it can be. No name is cut here.
+fn name_lines(s: str, n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let (start, gap, k): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b & 0xC0) == 0x80 { continue }
+        if k >= n {
+            let cut = if gap > start { gap } else { i }
+            out.push(s[start..cut].clone())
+            start = cut
+            k = cells(s[start..i].clone())
+        }
+        k += 1
+        if b == '-' || b == '/' || b == ' ' { gap = i + 1 }
+    }
+    if start < s.len() { out.push(s[start..s.len()].clone()) }
+    out
+}
+
+/// `3 commits`, `1 commit`.
+fn count(k: u64, one: str, many: str) -> str { if k == 1 { "1 $one" } else { "$k $many" } }
+
+/// Bytes as people say them: `640 MB`, `1.9 GB`.
+fn space(bytes: u64) -> str {
+    let mb = bytes / 1_000_000
+    if mb >= 1000 { "${mb / 1000}.${mb % 1000 / 100} GB" } else if mb > 0 { "$mb MB" } else { "${bytes / 1000} KB" }
+}
+
+/// `measuring` until it's known.
+fn space_or(bytes: Option<u64>, or: str) -> str { if bytes is .Some(b) { space(b) } else { or.clone() } }
+
+/// How long before `now` something was, both in Unix seconds.
+fn ago(then: u64, now: u64) -> str {
+    let s = if now > then { now - then } else { 0 }
+    if s < 60 { "just now" } else if s < 3600 { "${count(s / 60, "minute", "minutes")} ago" } else if s < 86400 { "${count(s / 3600, "hour", "hours")} ago" } else { "${count(s / 86400, "day", "days")} ago" }
+}
+
+/// A filled box, or one with an edge.
+fn block(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, ink: ui.Color, edge: Option<ui.Color>) {
+    let top = std.num.max(y, 0.0)
+    let tall = h - (top - y)
+    if tall <= 0.0 || w <= 0.0 { return }
+    v.row(key, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: std.num.max(x, 0.0), top } }) { mut v =>
+        v.decorative()
+        v.rect("r", ui.Box { w: .Fixed(w), h: .Fixed(tall), style: v.style(ui.Style { bg: .Some(ink), border: edge, border_w: if edge is .Some(_) { 1.0 } else { 0.0 }, corners: .Sharp, transition: .Snap }) })
+    }
+}
+
+fn rule(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, p: Look) { block(mut v, key, x, y, w, 1.0, p.line, .None) }
+
+/// An invisible button that fills its stack. What it looks like is drawn over it.
+fn hit(mut v: ui.View<Msg>, name: str, st: ui.Style, move msg: Msg) {
+    v.button_box("b", name, .Fill, .Fill, v.style(ui.Style { color: .Some(ui.Color.clear()), corners: .Sharp, transition: .Snap, ..st }), move msg)
+}
+
+/// `Main` makes something, `Lose` deletes work, `Off` can't be pressed now.
+@derive(Copy, Eq) enum Kind { Main, Plain, Lose, Off }
+
+fn button_wide(words: str, hot: str) -> f32 { wide(words, 13.0, TEXT) + 24.0 + (if hot.is_empty() { 0.0 } else { wide(hot, 12.0, TEXT) + 10.0 }) }
+
+const TALL: f32 = 34.0
+
+/// A button at `(x, y)`, with the key that does the same. Returns how wide it is.
+fn button(mut v: ui.View<Msg>, key: str, words: str, x: f32, y: f32, kind: Kind, hot: str, move msg: Msg, p: Look) -> f32 {
+    let w = button_wide(words, hot)
+    let face = if kind is .Main { BOLD } else { TEXT }
+    put(mut v, key, x, y, w, TALL) { mut v =>
+        if !(kind is .Off) {
+            let st = if kind is .Main { ui.Style { bg: .Some(p.stamp), hover_bg: .Some(p.red), pressed_bg: .Some(p.accent) } }
+                else { ui.Style { bg: .Some(p.ground), hover_bg: .Some(p.wash), pressed_bg: .Some(p.paper), border_w: 1.0, border: .Some(if kind is .Lose { p.red } else { p.edge }), hover_border: .Some(if kind is .Lose { p.red } else { p.dim }), pressed_border: .Some(p.red) } }
+            hit(mut v, words, st, move msg)
+        }
+        let ink = match kind { .Main => p.ground, .Off => p.faint, .Lose => p.red, .Plain => p.text }
+        v.stack("f", ui.Box { h: .Fill }) { mut v =>
+            v.decorative()
+            say(mut v, "t", words, 12.0, 22.0, 13.0, face, ink)
+            if !hot.is_empty() { say_to(mut v, "k", hot, w - 12.0, 22.0, 12.0, TEXT, if kind is .Main { p.ground } else { p.faint }) }
+        }
+    }
+    w
+}
+
+/// Words that can be pressed, standing on `y`. The place to press is 28 points high.
+fn link(mut v: ui.View<Msg>, key: str, words: str, x: f32, y: f32, size: f32, ink: ui.Color, move msg: Msg, p: Look) {
+    let w = wide(words, size, TEXT)
+    if y < 19.0 { return }
+    put(mut v, key, x - 4.0, y - 19.0, w + 8.0, 28.0) { mut v =>
+        let near = v.is_hovered(v.scope_id().child("b"))
+        hit(mut v, words, ui.Style { bg: .Some(ui.Color.clear()) }, move msg)
+        v.stack("f", ui.Box { h: .Fill }) { mut v => v.decorative(); say(mut v, "t", words, 4.0, 19.0, size, TEXT, if near { p.red } else { ink }) }
+    }
+}
+
+/// The page sinks into the ground where it goes on: `h` points down from `(x, y)`.
+fn sink(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, p: Look) {
+    put(mut v, "sink", x, y, w, h) { mut v => v.col("c", ui.Box { h: .Fill }) { mut v =>
+        v.decorative()
+        for k in 0..6u64 { v.rect("f$k", ui.Box { h: .Fixed(h / 6.0), style: v.style(ui.Style { bg: .Some(p.ground.with_alpha((k + 1).to_f32() / 6.5)) }) }) }
+    } }
+}

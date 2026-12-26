@@ -1,0 +1,27 @@
+namespace shunt
+
+priv fn piece(clone: u64, file: u64, held: u64, freed: u64) -> Piece { Piece { clone, file, held, freed, sharers: 2 } }
+
+test "counts only what one checkout holds alone" {
+    let main: Vec<Piece> = [piece(1, 1, 100, 0), piece(2, 2, 50, 50)]
+    // A clone of main's, one that was changed in part, and a new file.
+    let fork: Vec<Piece> = [piece(1, 3, 100, 0), piece(4, 4, 80, 30), piece(5, 5, 7, 7)]
+    assert own_bytes([main, fork]) == [50, 37]
+    assert own_bytes([[], []]) == [0, 0]
+}
+
+test "clones and links inside one checkout count once" {
+    // cargo clones its own files, and each alone would give back nothing
+    assert own_bytes([[], [piece(1, 1, 60, 0), piece(1, 2, 60, 0)]]) == [0, 60]
+    assert own_bytes([[], [piece(1, 1, 60, 60), piece(1, 1, 60, 60)]]) == [0, 60]
+    // A third one, outside every checkout, keeps the blocks.
+    let kept = Piece { clone: 1, file: 1, held: 60, freed: 0, sharers: 3 }
+    assert own_bytes([[], [kept, Piece { file: 2, ..kept }]]) == [0, 0]
+}
+
+test "sizes in words" {
+    assert show_bytes(0) == "0 MB"
+    assert show_bytes(1) == "1 MB"
+    assert show_bytes(588_031_664) == "589 MB"
+    assert show_bytes(1_830_000_000) == "1.8 GB"
+}

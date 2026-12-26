@@ -1,0 +1,60 @@
+/// The window: one page or the other, and on the way between them the heart that was pressed.
+namespace shunt.view
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = look()
+    let (w, tall) = (v.width(), v.height())
+    let h = s.page_high(w, tall)
+    // In a low window the answers lie over the foot of the page, and nothing of it shows through them.
+    let cut = if s.asks() { h } else { std.num.min(h, s.seen(w, tall)) }
+    if s.welcome is .Some(f) {
+        v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.ground), clip_children: true }) }) { mut v => welcome(mut v, s, f, w, tall, p) }
+        return
+    }
+    let here = s.page()
+    let t = s.inside()
+    let moves = s.trip is .Some(_)
+    // The words of one page are gone before those of the next come.
+    let (out, show): (f32, f32) = if here is .None { (1.0, 0.0) } else if moves { (ui.clamp01(1.0 - t / 0.32), ui.clamp01((t - 0.32) / 0.2)) } else { (0.0, 1.0) }
+    let most: f32 = if here is .Some(i) { let g = sheet(s, i, w, h); (g.rows - g.fit).to_f32() } else { plan(s, w, h).most }
+    keys(mut v, s, here, w, h)
+    v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.ground), clip_children: true }) }) { mut v =>
+        if out > 0.0 { v.stack("vault", ui.Box { h: .Fixed(cut), style: v.style(ui.Style { clip_children: true, opacity: out * ease(s.came.to_f32() / LEAVES.to_f32()), transition: .Snap }) }) { mut v => vault(mut v, s, w, h, p) } }
+        if here is .Some(i) {
+            if show > 0.0 { v.stack("page", ui.Box { h: .Fixed(cut), style: v.style(ui.Style { clip_children: true, opacity: show, transition: .Snap }) }) { mut v => repo(mut v, s, i, w, h, if moves { ease((t - 0.4) / 0.6) * 0.999 } else { 1.0 }, p) } }
+            if moves {
+                let r: view Heart = s.hearts[i]
+                let g = sheet(s, i, w, h)
+                let (x0, y0, s0) = spot_of(s, r.path, w, h)
+                let k = ease(t / 0.5)
+                let size = s0 + (g.hs - s0) * k
+                let (x, y) = (x0 + (g.hx - x0) * k, y0 + (g.hy - y0) * k)
+                organ(mut v, "trip", x, y, size, 0.0, r.held() == 0 || r.broken(), [], p)
+                if out > 0.0 { v.stack("tripname", ui.Box { h: .Fill, style: v.style(ui.Style { opacity: out, transition: .Snap }) }) { mut v => v.decorative(); say_mid(mut v, "t", r.name, x, y + size + 20.0, 14.0, BOLD, p.text) } }
+            }
+        }
+        talk(mut v, s, w, tall, p)
+    }
+    v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Wheel(dy, most)), _ => .Pass } }
+}
+
+priv fn keys(mut v: ui.View<Msg>, s: State, here: Option<u64>, w: f32, h: f32) {
+    let none = ui.Mods {}
+    v.key(ui.KeyIn.Escape, none, .Close)
+    v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { cmd: true }, .Seek)
+    let asks = s.asks()
+    if !asks { v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true }, .Chat) }
+    // In a field these are letters, and in a question there is nothing to go to.
+    if s.typing || asks { return }
+    v.key(ui.KeyIn.Char { ch: '/' }, none, .Seek)
+    v.key(ui.KeyIn.Char { ch: 'r' }, none, .Look)
+    if here is .Some(i) {
+        v.key(ui.KeyIn.Char { ch: 'n' }, none, .Name)
+        let g = sheet(s, i, w, h)
+        if repo_step(s, i, g, true) is .Some(m) { v.key(ui.KeyIn.Down, none, move m) }
+        if repo_step(s, i, g, false) is .Some(m) { v.key(ui.KeyIn.Up, none, move m) }
+        return
+    }
+    let all = plan(s, w, h)
+    for k in [ui.KeyIn.Left, .Right, .Up, .Down] { if vault_step(s, all, h, k) is .Some(m) { v.key(k, none, move m) } }
+}

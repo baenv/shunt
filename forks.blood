@@ -1,0 +1,912 @@
+/// Makes, lists and removes forks: a git worktree plus copy-on-write clones of what git ignores.
+namespace shunt
+
+/// Why a command stopped, in words for the person who typed it.
+@derive(Eq, std.Show)
+pub struct Stop { pub message: str }
+
+/// Where a repository's checkouts are.
+pub struct Repo {
+    /// The checkout the command was run in.
+    here: str
+    /// The first checkout, the one that isn't a worktree.
+    main: str
+    /// The folder that holds the forks: `../app.shunt` for `app`.
+    home: str
+    all: Vec<Worktree>
+}
+
+/// How many `cp` run at once.
+const COPIES: u64 = 4
+
+/// Runs `git ARGS` in `dir` (the current folder when empty) and returns what it printed.
+fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Stop } {
+    let cmd = std.sys.command("git")
+    if !dir.is_empty() {
+        cmd.args.push("-C")
+        cmd.args.push(dir.clone())
+    }
+    for a in args { cmd.args.push(a.clone()) }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail Stop { message: "can't run git. is it installed?" } }
+    if out.status != std.sys.Exit.Code(0) { fail Stop { message: out.stderr.trim() } }
+    out.stdout.clone()
+}
+
+/// Whether git answers `args` with success.
+fn holds(dir: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let _ = git(dir, args) catch { Stop { .. } => return false }
+    true
+}
+
+/// The branch the main checkout has open, or the start of its commit when it has none.
+pub fn into_of(repo: Repo) -> str {
+    let w = repo.all[0]
+    if w.branch.is_empty() { w.head[0..std.num.min(w.head.len(), 7)].clone() } else { w.branch.clone() }
+}
+
+/// Finds the repository around the current folder.
+pub fn open_repo() -> Repo needs { std.sys.Process } fails { Stop } { open_repo_at("")? }
+
+/// Finds the repository around `dir`, or around the current folder when it's empty.
+pub fn open_repo_at(dir: str) -> Repo needs { std.sys.Process } fails { Stop } {
+    let here = git(dir, ["rev-parse", "--show-toplevel"])?
+    if here.ends_with("\n") { here = here[0..here.len() - 1].clone() }
+    let all = parse_worktrees(git(here, ["worktree", "list", "--porcelain", "-z"])?)
+    if all.is_empty() || all[0].bare { fail Stop { message: "shunt needs a normal checkout, not a bare repository" } }
+    for i in 0..all.len() { all[i].path = disk_path(all[i].path) }
+    let main = all[0].path.clone()
+    Repo { here, home: "$main.shunt", main, all }
+}
+
+/// Git-ignored paths under `root`, a wholly ignored folder as one path that ends in `/`.
+priv fn ignored(root: str) -> Vec<str> needs { std.sys.Process } fails { Stop } {
+    split_nul(git(root, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"])?)
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } fails { Stop } {
+    std.sys.Fs.exists(path) catch { e => fail Stop { message: "$e" } }
+}
+
+/// The `cp` that clones `from` to `to`. With `full`, it copies where the disk can't share.
+priv fn copy_command(from: str, to: str, full: bool) -> std.sys.Command {
+    let cmd = std.sys.command("cp")
+    if std.os.target() is .MacOs {
+        // /bin/cp, as a GNU cp earlier on PATH has no -c.
+        cmd.program = "/bin/cp"
+        cmd.args = if full { ["-R", "-p"] } else { ["-c", "-R", "-p"] }
+    } else {
+        cmd.args = ["-a", if full { "--reflink=auto" } else { "--reflink=always" }]
+    }
+    cmd.args.push(from.clone())
+    cmd.args.push(to.clone())
+    cmd
+}
+
+/// Whether the disk can share blocks between `from` and a new file `to`. Leaves no file.
+/// macOS's `cp -c` copies in full without a word when it can't, so this asks the kernel.
+priv fn can_share(from: str, to: str) -> bool needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let shared = if std.os.target() is .MacOs {
+        try {
+            let fd = std.sys.Fs.open(from, .Read)?
+            defer std.sys.close_quiet(move fd)
+            std.os.clone_file_fd_to_path(fd, to)?
+        } catch { _ => false }
+    } else {
+        try { std.sys.Process.run_status(copy_command(from, to, false))?.status == std.sys.Exit.Code(0) } catch { _ => false }
+    }
+    std.sys.Fs.remove(to) catch { _ => {} }
+    shared
+}
+
+/// Clones the file or folder `from` to the new path `to` in one call, which macOS can do and which is many
+/// times faster than `cp` on a folder with many files. False when it can't. Then there's nothing at `to`.
+priv fn clone_whole(from: str, to: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return false }
+    let st = std.sys.Fs.lstat(from) catch { _ => return false }
+    // Opening a link would clone what it points to.
+    if !(st.kind is .Dir || st.kind is .File) { return false }
+    let done = try {
+        let fd = std.sys.Fs.open(from, .Read)?
+        defer std.sys.close_quiet(move fd)
+        std.os.clone_file_fd_to_path(fd, to)?
+    } catch { _ => false }
+    if !done { std.sys.Fs.remove_tree(to) catch { _ => {} } }
+    done
+}
+
+/// What `new_fork` did.
+pub struct Made {
+    pub path: str
+    /// The remote's branch it began at, as `origin/fix`, when only a remote had one. Else empty.
+    pub follows: str
+    pub cloned: Vec<str>
+    /// Crates cargo has to build again, as what's in `target` carries the path of the other checkout.
+    pub rebuilt: u64
+    /// Paths left out, each with the reason.
+    pub left: Vec<str>
+}
+
+/// Makes a worktree for `branch` and clones what git ignores in the current checkout into it.
+/// A failed clone takes the new worktree and the new branch away again.
+pub fn new_fork(repo: Repo, branch: str, skip: Vec<str>, full: bool) -> Made
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { Stop } {
+    let _ = git(repo.main, ["check-ref-format", "--branch", branch.clone()]) catch { Stop { .. } => fail Stop { message: "'$branch' can't be a branch name${if branch.contains(" ") { ", as it has a space. try ${branch.trim().replace(" ", "-")}" } else { "" }}" } }
+    let path = "${repo.home}/${folder_of(branch)}"
+    if exists(path)? { fail Stop { message: "$path is there already" } }
+    std.sys.Fs.make_dir_all(repo.home) catch { e => fail Stop { message: "$e" } }
+    let known = !git(repo.main, ["for-each-ref", "--format=%(refname)", "refs/heads/$branch"])?.is_empty()
+    let follows = if known { "" } else { remote_branch(repo, branch)? }
+    let common = git(repo.main, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?.trim()
+    let shares = can_share("$common/HEAD", "${repo.home}/.probe-${folder_of(branch)}")
+    let sparse = (git(repo.here, ["config", "--type=bool", "--get", "core.sparseCheckout"]) ?? "").trim() == "true"
+    // Only macOS keeps a file's times when it clones it, and without them there's little to win.
+    let whole = shares && !sparse && std.os.target() is .MacOs
+    let args: Vec<str> = ["worktree", "add", "--quiet"]
+    if whole { args.push("--no-checkout") }
+    if known {
+        args.push(path.clone())
+        args.push(branch.clone())
+    } else if !follows.is_empty() {
+        for a in ["--track", "-b", branch.clone(), path.clone(), follows.clone()] { args.push(a.clone()) }
+    } else {
+        for a in ["--no-track", "-b", branch.clone(), path.clone()] { args.push(a.clone()) }
+    }
+    let _ = git(repo.here, args)?
+    let made = try fill(repo, path, skip, full, shares, whole)
+    match made {
+        .Ok(m) => {
+            m.follows = follows
+            // done_fork deletes only branches that carry this mark. git drops it with the branch.
+            // It's the commit the branch began at, so clean_forks can tell a new one from a merged one.
+            if !known { let _ = git(repo.main, ["config", "branch.$branch.shunt", git(path, ["rev-parse", "HEAD"])?.trim()])? }
+            m
+        },
+        .Err(e) => {
+            let _ = git(repo.main, ["worktree", "remove", "--force", path.clone()])?
+            if !known { let _ = git(repo.main, ["branch", "-D", branch.clone()])? }
+            fail e
+        },
+    }
+}
+
+/// The one remote branch called `branch`, as `origin/fix`, or nothing. As git last fetched it.
+priv fn remote_branch(repo: Repo, branch: str) -> str needs { std.sys.Process } fails { Stop } {
+    let found: Vec<str> = []
+    for remote in git(repo.main, ["remote"])?.lines() {
+        if holds(repo.main, ["rev-parse", "-q", "--verify", "refs/remotes/$remote/$branch"]) { found.push("$remote/$branch") }
+    }
+    if found.len() > 1 { fail Stop { message: "${std.text.join(found, " and ")} both exist. pick one: git branch --track $branch ${found[0]}" } }
+    if found.is_empty() { "" } else { found[0].clone() }
+}
+
+priv fn fill(repo: Repo, path: str, skip: Vec<str>, full: bool, shares: bool, whole: bool) -> Made
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { Stop } {
+    let made = Made { path: path.clone(), follows: "", cloned: [], rebuilt: 0, left: [] }
+    if whole { check_out(repo.here, path)? }
+    let jobs: Vec<std.sys.Command> = []
+    for item in ignored(repo.here)? {
+        let folder = item.ends_with("/")
+        let rel = if folder { item[0..item.len() - 1].clone() } else { item.clone() }
+        let from = "${repo.here}/$rel"
+        let to = "$path/$rel"
+        if skip.contains(rel) || skip.contains(leaf(rel)) {
+            made.left.push("$rel: you skipped it")
+        } else if holds_worktree(repo.all, from) {
+            made.left.push("$rel: it holds other worktrees")
+        } else if folder && exists("$from/pyvenv.cfg")? {
+            made.left.push("$rel: a Python venv keeps its old path. make a new one")
+        } else if folder && !shares && !full {
+            made.left.push("$rel: this disk can't share files. --copy copies it in full")
+        } else if exists(to)? {
+            made.left.push("$rel: the branch has its own")
+        } else {
+            let parent = std.path.parent(to) ?? path.clone()
+            std.sys.Fs.make_dir_all(parent) catch { e => fail Stop { message: "$e" } }
+            if !shares || !clone_whole(from, to) { jobs.push(copy_command(from, to, full || !shares)) }
+            made.cloned.push(rel)
+        }
+    }
+    let results = std.sys.run_batch(jobs, COPIES) catch { e => fail Stop { message: "can't run cp: $e" } }
+    for r in results {
+        if r.status != std.sys.Exit.Code(0) { fail Stop { message: "the clone failed, so the fork is gone again. ${r.stderr.trim()}" } }
+    }
+    if whole { made.rebuilt = unbind_cargo(repo.here, path, made.cloned)? }
+    made
+}
+
+/// Fills an empty worktree by cloning from `here` each file that its commit has in the same form.
+/// git then reads every file against the commit and writes those that differ, so what `here` has
+/// uncommitted stays there. The clones keep their times, so build tools see nothing new.
+priv fn check_out(here: str, path: str) needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { Stop } {
+    let wanted: Set<str> = Set.new<str>()
+    for f in parse_files(git(path, ["ls-tree", "-r", "-z", "HEAD"])?) { let _ = wanted.insert(f.clone()) }
+    let folders: Set<str> = Set.new<str>()
+    for f in parse_files(git(here, ["ls-files", "-s", "-z", "--full-name"])?) {
+        if !wanted.contains(f) { continue }
+        let rel: view str = f[(f.find("\t") ?? 0) + 1..f.len()]
+        let to = "$path/$rel"
+        let folder = std.path.parent(to) ?? path.clone()
+        if folders.insert(folder.clone()) { std.sys.Fs.make_dir_all(folder) catch { e => fail Stop { message: "$e" } } }
+        // One that can't be cloned is left for git to write.
+        let fd = std.sys.Fs.open("$here/$rel", .Read) catch { _ => continue }
+        let _ = std.os.clone_file_fd_to_path(fd, to) catch { _ => false }
+        std.sys.close_quiet(move fd)
+    }
+    let _ = git(path, ["read-tree", "HEAD"])?
+    // It fails when a file differs. The checkout after it puts that right.
+    let _ = git(path, ["update-index", "-q", "--refresh"]) catch { Stop { .. } => "" }
+    let _ = git(path, ["checkout", "--quiet", "--force"])?
+}
+
+/// Whether a checkout lies at or under `path`, as `.claude/worktrees` does.
+priv fn holds_worktree(all: Vec<Worktree>, path: str) -> bool {
+    for w in all { if is_within(w.path, path) { return true } }
+    false
+}
+
+/// A worktree, and what would be lost with it.
+pub struct Fork {
+    pub tree: Worktree
+    /// Whether it's in shunt's folder, so `shunt done` takes it.
+    pub ours: bool
+    /// Files with changes that aren't committed, new files included.
+    pub dirty: u64
+    /// Commits that stand on no other branch.
+    pub alone: u64
+}
+
+/// The worktrees that are there, read from git, so there's no list to go stale. With `every`, also
+/// those shunt didn't make, such as an agent's.
+priv fn worktrees(repo: Repo, every: bool) -> Vec<Worktree> needs { std.sys.Fs } fails { Stop } {
+    let out: Vec<Worktree> = []
+    for w in repo.all {
+        if w.path == repo.main || is_scratch(w.path) || !(every || is_within(w.path, repo.home)) || !exists(w.path)? { continue }
+        out.push(w.clone())
+    }
+    out
+}
+
+priv fn look(repo: Repo, w: Worktree) -> Fork needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let dirty = uncommitted(w.path)?.len()
+    Fork { tree: w.clone(), ours: is_within(w.path, repo.home), dirty, alone: commits_alone(repo, w)? }
+}
+
+/// Files that aren't committed, as git's two letters, a space and the path. A new folder counts
+/// as all the files in it, since that's what would be lost. It takes no lock, so it never stops what an agent does there.
+fn uncommitted(path: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let out: Vec<str> = []
+    for c in split_nul(git(path, ["--no-optional-locks", "status", "--porcelain", "--no-renames", "--untracked-files=all", "-z"])?) {
+        // git names a repository inside this one, but not what is in it.
+        if c.starts_with("?? ") && c.ends_with("/") { for f in files_below(path, c[3..c.len() - 1].clone())? { out.push("?? $f") } } else { out.push(c.clone()) }
+    }
+    out.append_move(unseen_changes(path)?)
+    out
+}
+
+/// Every file in a folder, as paths from `root`.
+priv fn files_below(root: str, folder: str) -> Vec<str> needs { std.sys.Fs } fails { Stop } {
+    let out: Vec<str> = []
+    let left: Vec<str> = [folder.clone()]
+    while !left.is_empty() {
+        let at = left.pop() catch { NotFound => break }
+        for e in std.sys.Fs.list("$root/$at") catch { e => fail Stop { message: "$e" } } { if e.kind is .Dir { left.push("$at/${e.name}") } else { out.push("$at/${e.name}") } }
+    }
+    out.sort()
+    out
+}
+
+/// Changed files that git was told not to look at (`skip-worktree` or `assume-unchanged`), so `git status` leaves them out.
+fn unseen_changes(path: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let flagged: Vec<str> = []
+    for l in split_nul(git(path, ["ls-files", "-v", "-z"])?) { if !l.starts_with("H ") && l.len() > 2 && (l.starts_with("S ") || l.byte(0) >= 'a') { flagged.push(l[2..l.len()].clone()) } }
+    let out: Vec<str> = []
+    for f in flagged {
+        // One that isn't there was left out by a sparse checkout.
+        if !exists("$path/$f")? { continue }
+        let was = git(path, ["rev-parse", "-q", "--verify", ":0:$f"]) catch { Stop { .. } => "" }
+        let now = git(path, ["hash-object", "--", f.clone()]) catch { Stop { .. } => "?" }
+        if was.trim() != now.trim() { out.push(" M $f") }
+    }
+    out
+}
+
+/// `path` as a shell takes it.
+priv fn quoted(path: str) -> str { "'${std.text.replace(path, "'", "'\\''")}'" }
+
+/// Why the worktree `w` can't be removed, whatever a person says: what would go with it can't be named.
+priv fn bars(repo: Repo, w: Worktree) -> str needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    if w.locked { return "it's locked. look why, then:\ngit -C ${quoted(repo.main)} worktree unlock ${quoted(w.path)}" }
+    for o in repo.all { if o.path != w.path && is_within(o.path, w.path) { return "another worktree is in it: ${o.path[w.path.len() + 1..o.path.len()]}. remove that one first" } }
+    let own = git(w.path, ["rev-parse", "--absolute-git-dir"])?.trim()
+    // Commits made in a submodule are kept there, and go with it.
+    if exists("$own/modules")? { return "it has submodules, with git data of their own. look in them first, as this deletes them and all that is only here:\ngit -C ${quoted(repo.main)} worktree remove --force ${quoted(w.path)}" }
+    if exists("$own/rebase-merge/autostash")? || exists("$own/rebase-apply/autostash")? { return "a rebase in it put changes aside. finish or abort it first" }
+    ""
+}
+
+/// The fork called `name`.
+priv fn find_fork(repo: Repo, name: str) -> Fork needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let path = "${repo.home}/${folder_of(name)}"
+    for w in worktrees(repo, false)? { if w.path == path || w.branch == name && w.path == disk_path(path) { return look(repo, w)? } }
+    fail Stop { message: "no fork '$name'. see: shunt ls" }
+}
+
+/// One worktree in `shunt ls --json`.
+@derive(std.Json, Eq)
+pub struct ForkFacts {
+    /// Empty when HEAD is detached.
+    pub branch: str
+    pub path: str
+    pub head: str
+    pub ours: bool
+    pub dirty: u64
+    pub alone: u64
+    /// Files git ignores that were made or changed here, by the rule `shunt done` goes by.
+    pub only: u64
+    /// The first of those.
+    pub some: Vec<str>
+    /// Commits this one has and the main checkout doesn't, whether or not another branch has them.
+    pub ahead: u64
+    /// Commits the main checkout has and this one doesn't.
+    pub behind: u64
+    /// When its last commit was made, in Unix seconds. 0 before the first one.
+    pub last: u64
+    pub subject: str
+    /// Bytes that come back when it goes. Null when they weren't measured.
+    pub own: Option<u64>
+    /// Why clean keeps it. Empty when it can go.
+    pub kept: str = ""
+}
+
+/// How many ignored files a fork's facts name. A folder of renders can hold thousands.
+const NAMED: u64 = 8
+
+/// All that `shunt map` draws, and what `shunt ls --json` prints.
+@derive(std.Json, Eq)
+pub struct Facts {
+    pub name: str
+    pub path: str
+    pub branch: str
+    pub head: str
+    /// When this was read, in Unix seconds.
+    pub read: u64
+    pub forks: Vec<ForkFacts>
+}
+
+/// What each checkout in `repo.all` holds alone.
+pub fn measure(repo: Repo) -> Option<Vec<u64>> needs { std.sys.Fs, std.os.Libc, Disk, std.tasks.Tasks } {
+    let paths: Vec<str> = []
+    for w in repo.all { paths.push(w.path.clone()) }
+    sizes_of(paths)
+}
+
+/// What each worktree gives back, by its path. Nothing where the system can't say.
+pub fn own_of(repo: Repo) -> Vec<(str, u64)> needs { std.sys.Fs, std.os.Libc, Disk, std.tasks.Tasks } fails { Stop } {
+    let sizes = measure(repo)
+    let out: Vec<(str, u64)> = []
+    for w in worktrees(repo, true)? { if size_at(repo, sizes, w.path) is .Some(n) { out.push((w.path.clone(), n)) } }
+    out
+}
+
+/// The size of the checkout at `path`, from what `measure` gave.
+pub fn size_at(repo: Repo, sizes: Option<Vec<u64>>, path: str) -> Option<u64> {
+    let .Some(all) = sizes else { return .None }
+    for i in 0..repo.all.len() { if repo.all[i].path == path { return .Some(all[i]) } }
+    .None
+}
+
+/// Looks at every worktree at once, and at the disk meanwhile if `sized`.
+pub fn facts_of(repo: Repo, read: u64, sized: bool) -> Facts needs { std.sys.Process, std.sys.Fs, std.os.Libc, Disk, std.tasks.Tasks } fails { Stop } {
+    let (sizes, found) = scope {
+        let sizes = fork { if sized { measure(repo) } else { Option<Vec<u64>>.None } }
+        let found = try held_of(repo)
+        (std.tasks.Task.join_ok(move sizes), found)
+    }
+    let forks: Vec<ForkFacts> = []
+    let held = found?
+    for h in move held {
+        h.facts.own = size_at(repo, sizes, h.facts.path)
+        forks.push(h.facts)
+    }
+    Facts { name: leaf(repo.main), path: repo.main.clone(), branch: repo.all[0].branch.clone(), head: repo.all[0].head.clone(), read, forks }
+}
+
+/// A worktree as it was at one moment: its facts, and what goes with it.
+pub struct Held {
+    pub facts: ForkFacts
+    /// Whether removing it deletes its branch.
+    pub goes: bool
+    /// Programs working here, in words.
+    pub busy: str = ""
+    pub landed: bool
+    /// The first files that aren't committed.
+    pub files: Vec<str>
+    /// Why nobody can remove it, not even after a question.
+    pub bars: str
+}
+
+/// Every worktree of the repository, shunt's or not.
+pub fn held_of(repo: Repo) -> Vec<Held> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { Stop } {
+    read_trees(repo, worktrees(repo, true)?)?
+}
+
+priv fn read_trees(repo: Repo, trees: Vec<Worktree>) -> Vec<Held> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { Stop } {
+    let (ps, found) = scope {
+        let ps = fork { programs() }
+        let found = std.tasks.par_map(trees) { w => try held_at(repo, w) }
+        (std.tasks.Task.join_ok(move ps), found)
+    }
+    let out: Vec<Held> = []
+    for item in move found {
+        let h = item?
+        h.with_programs(ps.in_tree(h.facts.path, false))
+        out.push(h)
+    }
+    out
+}
+
+priv fn Held.with_programs(mut h: Held, names: Vec<str>) {
+    h.busy = running(names)
+    if !h.busy.is_empty() { h.facts.kept = h.busy.clone() }
+}
+
+priv fn held_at(repo: Repo, w: Worktree) -> Held needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let changes = uncommitted(w.path)?
+    let files: Vec<str> = []
+    for i in 0..std.num.min(changes.len(), NAMED) { files.push(changes[i][3..changes[i].len()].clone()) }
+    let hidden = ignored(w.path)?
+    let changed = changed_settings(repo, w.path, hidden)?
+    let made = only_here(repo, w.path, hidden)?
+    let both = w.begun() && repo.all[0].begun()
+    let (ahead, behind): (u64, u64) = if both { apart(repo, w)? } else { (0, 0) }
+    let commit = if w.begun() { git(w.path, ["log", "-1", "--format=%ct %s"])?.trim() } else { "0" }
+    let cut = commit.find(" ") ?? commit.len()
+    let took = ahead > 0 && landed(repo, w, true)
+    let alone = if took { 0 } else { commits_alone(repo, w)? }
+    let began = began_at(repo, w.branch)
+    let goes = goes_with(repo, w.branch, began)
+    let bar = bars(repo, w)?
+    let kept = unfinished(began, w, changes.len(), both && (ahead == 0 || took))
+    if kept.is_empty() { kept = if goes && alone > 0 { UNMERGED } else { bar.clone() } }
+    if kept.is_empty() { kept = why_left(changed, made) }
+    if kept.is_empty() && !is_within(w.path, repo.home) { kept = UNKNOWN }
+    let only = move changed
+    only.append_move(move made)
+    let some: Vec<str> = []
+    for i in 0..std.num.min(only.len(), NAMED) { some.push(only[i].clone()) }
+    let facts = ForkFacts {
+        branch: w.branch.clone(),
+        path: w.path.clone(),
+        head: w.head.clone(),
+        ours: is_within(w.path, repo.home),
+        dirty: changes.len(),
+        alone,
+        only: only.len(),
+        some,
+        ahead, behind, kept,
+        last: std.num.parse_u64(commit[0..cut]) catch { _ => fail Stop { message: "can't read the time of a commit" } },
+        subject: commit[cut..commit.len()].trim(),
+        own: .None,
+    }
+    Held { facts, goes, landed: took, files, bars: bar }
+}
+
+/// Whether shunt made `branch`, so that it goes with its fork.
+priv fn branch_goes(repo: Repo, branch: str) -> bool needs { std.sys.Process } {
+    goes_with(repo, branch, began_at(repo, branch))
+}
+
+priv fn began_at(repo: Repo, branch: str) -> str needs { std.sys.Process } {
+    if branch.is_empty() { "" } else { (git(repo.main, ["config", "--get", "branch.$branch.shunt"]) ?? "").trim() }
+}
+
+priv fn goes_with(repo: Repo, branch: str, began: str) -> bool {
+    // One that is open in two worktrees stays for the other.
+    !began.is_empty() && repo.all.count({ w => w.branch == branch }) < 2
+}
+
+/// The branches `new_fork` would open instead of making one: those here, then those on a remote.
+pub fn branches_of(repo: Repo) -> (Vec<str>, Vec<str>) needs { std.sys.Process } fails { Stop } {
+    let here: Vec<str> = []
+    for b in git(repo.main, ["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"])?.lines() { here.push(b.clone()) }
+    let far: Vec<str> = []
+    for b in git(repo.main, ["for-each-ref", "--format=%(refname:lstrip=3)", "refs/remotes"])?.lines() { if b != "HEAD" { far.push(b.clone()) } }
+    (here, far)
+}
+
+/// The map as one HTML page that needs no network. `<` is escaped, so no branch name or commit
+/// message can end the script it stands in.
+pub fn map_page(facts: Facts) -> str {
+    MAP_PAGE.replace("/*DATA*/", std.json.encode<Facts>(facts).replace("<", "\\u003c"))
+}
+
+priv fn commits_alone(repo: Repo, w: Worktree) -> u64 needs { std.sys.Process } fails { Stop } {
+    if !w.begun() { return 0 }
+    let args: Vec<str> = [w.head.clone(), "--not"]
+    if !w.branch.is_empty() { args.push("--exclude=${w.branch}") }
+    args.push("--branches")
+    args.push("--remotes")
+    count_commits(repo, args)?
+}
+
+/// Count both sides in one walk.
+priv fn apart(repo: Repo, w: Worktree) -> (u64, u64) needs { std.sys.Process } fails { Stop } {
+    let counts = git(repo.main, ["rev-list", "--left-right", "--count", "${w.head}...${repo.all[0].head}"])?.trim().split("\t")
+    if counts.len() != 2 { fail Stop { message: "can't read git's commit counts" } }
+    try { (std.num.parse_u64(counts[0])?, std.num.parse_u64(counts[1])?) } catch { _ => fail Stop { message: "can't read git's commit counts" } }
+}
+
+/// `git rev-list --count` over `range`.
+priv fn count_commits(repo: Repo, range: Vec<str>) -> u64 needs { std.sys.Process } fails { Stop } {
+    let args: Vec<str> = ["rev-list", "--count"]
+    for r in range { args.push(r.clone()) }
+    std.num.parse_u64(git(repo.main, args)?.trim()) catch { _ => fail Stop { message: "can't read git's commit count" } }
+}
+
+/// Removes a fork, and its branch if shunt made it. Refuses while work would be lost, unless `force`.
+/// Returns lines to show.
+pub fn done_fork(repo: Repo, name: str, force: bool) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { Stop } {
+    let (ps, found) = scope {
+        let ps = fork { if force { Programs {} } else { programs() } }
+        let found = try find_fork(repo, name)
+        (std.tasks.Task.join_ok(move ps), found)
+    }
+    let fork = found?
+    let names: Vec<str> = if force { [] } else { ps.in_tree(fork.tree.path, true) }
+    let print = print_of(repo, fork.tree, names)?
+    if !force {
+        let why = losses(repo, fork, names)?
+        if !why.is_empty() { fail Stop { message: "kept '$name': ${std.text.join(why, ", ")}. --force removes it anyway" } }
+    }
+    let gone = take_away(repo, fork, force, print, true)?
+    let said: Vec<str> = ["removed $name"]
+    if !gone.branch.is_empty() { said.push("removed branch ${gone.branch}") }
+    if !gone.note.is_empty() { said.push(gone.note.clone()) }
+    if gone.lost > 0 { said.push(gone.recovery()) }
+    said
+}
+
+/// A worktree that was removed.
+pub struct Gone {
+    /// The branch that went with it, or nothing.
+    pub branch: str
+    pub head: str
+    /// Commits that are on no branch now.
+    pub lost: u64
+    /// What didn't go as asked, or nothing.
+    pub note: str = ""
+}
+
+pub fn Gone.recovery(g: Gone) -> str { "its last commit was ${g.head}. git keeps it for a while: git branch NAME ${g.head}" }
+
+/// A branch that stays keeps its commits.
+priv fn losing(repo: Repo, fork: Fork) -> u64 needs { std.sys.Process } {
+    if fork.tree.branch.is_empty() || branch_goes(repo, fork.tree.branch) { fork.alone } else { 0 }
+}
+
+/// What would be lost with `fork`, each in words.
+priv fn losses(repo: Repo, fork: Fork, names: Vec<str>) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let why: Vec<str> = []
+    let bar = bars(repo, fork.tree)?
+    if !bar.is_empty() { why.push(bar) }
+    if fork.dirty > 0 { why.push("${fork.dirty} files aren't committed") }
+    let commits = losing(repo, fork)
+    if !names.is_empty() { why.push(running(names)) }
+    if commits > 0 && !landed(repo, fork.tree, true) { why.push("$commits commits are on no other branch") }
+    let hidden = ignored(fork.tree.path)?
+    for rel in changed_settings(repo, fork.tree.path, hidden)? { why.push("$rel differs from the main checkout") }
+    let only = only_here(repo, fork.tree.path, hidden)?
+    if !only.is_empty() { why.push(show_only(only)) }
+    why
+}
+
+/// Removes the worktree if it still is as `print` says. It's moved aside first and looked at once more there, so that
+/// nothing saved at the last moment goes with it.
+priv fn take_away(repo: Repo, fork: Fork, force: bool, print: Vec<str>, named: bool) -> Gone needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let w = fork.tree
+    let bar = bars(repo, w)?
+    if !bar.is_empty() { fail Stop { message: bar } }
+    let branch = if branch_goes(repo, w.branch) { w.branch.clone() } else { "" }
+    let lost = losing(repo, fork)
+    let aside = "${std.path.parent(w.path) ?? repo.home}/.going-${leaf(w.path)}"
+    // One may be left from a time when files couldn't be deleted.
+    let first = aside.clone()
+    let k: u64 = 2
+    while exists(aside)? { aside = "$first-$k"; k += 1 }
+    let names: Vec<str> = if named && force { [] } else { programs().in_tree(w.path, named) }
+    if !force && !names.is_empty() {
+        let why = running(names)
+        fail Stop { message: if named { "kept '${w.branch}': $why" } else { why } }
+    }
+    if force && !named {
+        let news = changed_since([l.clone() for l in print if l.starts_with("running\t")], ["running\t$n" for n in names])
+        if !news.is_empty() { fail Stop { message: "$CHANGED${show_some(news)}" } }
+    }
+    let _ = git(repo.main, ["worktree", "move", w.path.clone(), aside.clone()])?
+    let after: Vec<str> = if named && force { [] } else { programs().in_tree(disk_path(aside), named) }
+    let news: Vec<str> = try {
+        let now = Worktree { path: aside.clone(), head: git(aside, ["rev-parse", "HEAD"]) ?? w.head, branch: w.branch.clone() }
+        now.head = now.head.trim()
+        changed_since(print, print_of(repo, now, after)?)
+    } catch { Stop { message } => [message.clone()] }
+    if !news.is_empty() {
+        let _ = git(repo.main, ["worktree", "move", aside.clone(), w.path.clone()]) catch { Stop { .. } => fail Stop { message: "kept: ${show_some(news)} changed meanwhile. it's now in $aside" } }
+        if !force && !after.is_empty() { fail Stop { message: running(after) } }
+        fail Stop { message: "$CHANGED${show_some(news)}" }
+    }
+    let args: Vec<str> = ["worktree", "remove", aside.clone()]
+    if force { args.push("--force") }
+    let note = ""
+    let _ = git(repo.main, args) catch { Stop { message } => {
+        // git may have let go of it and then failed to delete a file.
+        if stands(repo, aside) {
+            let _ = holds(repo.main, ["worktree", "move", aside.clone(), w.path.clone()])
+            fail Stop { message: message.clone() }
+        }
+        note = "some of its files couldn't be deleted. they are in $aside"
+        ""
+    } }
+    // Only if the branch is where it was: a commit made this moment stays.
+    if !branch.is_empty() {
+        if holds(repo.main, ["update-ref", "-d", "refs/heads/$branch", w.head.clone()]) { let _ = holds(repo.main, ["config", "--remove-section", "branch.$branch"]) }
+        else { note = "$branch has a new commit, so the branch stays"; branch = ""; lost = 0 }
+    }
+    Gone { branch, head: w.head.clone(), lost, note }
+}
+
+/// Whether git still knows a worktree at `path`.
+priv fn stands(repo: Repo, path: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let _ = try { tree_at(open_repo_at(repo.main)?, path)? } catch { Stop { .. } => return false }
+    true
+}
+
+/// The worktree at `path`, whoever made it.
+fn tree_at(repo: Repo, path: str) -> Worktree needs { std.sys.Fs } fails { Stop } {
+    for w in worktrees(repo, true)? { if w.path == path { return w.clone() } }
+    fail Stop { message: "it isn't there any more" }
+}
+
+/// The worktree at `path` as it is now, and a print of all that removing it would lose.
+pub fn weigh(repo: Repo, path: str) -> (Held, Vec<str>) needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let w = tree_at(repo, path)?
+    // The print comes first, so what changes while the rest is read still counts as a change.
+    let names = programs().in_tree(path, false)
+    let print = print_of(repo, w, names)?
+    let h = held_at(repo, w)?
+    h.with_programs(names)
+    (h, print)
+}
+
+/// The first commits at `path` that are on no other branch, each with its subject.
+pub fn alone_at(repo: Repo, path: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let w = tree_at(repo, path)?
+    if !w.begun() { return [] }
+    let args: Vec<str> = ["log", "--no-decorate", "--format=%h %s", "-n", "8", w.head.clone(), "--not"]
+    if !w.branch.is_empty() { args.push("--exclude=${w.branch}") }
+    args.push("--branches")
+    args.push("--remotes")
+    git(repo.main, args)?.lines()
+}
+
+/// A line for the commit and one for each file at risk, with its size and time. Two prints are the same
+/// only when nothing was written in between, though the counts may be.
+priv fn print_of(repo: Repo, w: Worktree, names: Vec<str>) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let out: Vec<str> = ["${w.head} ${commits_alone(repo, w)?} ${branch_goes(repo, w.branch)}\tits commits"]
+    for name in names { out.push("running\t$name") }
+    let paths: Vec<str> = []
+    for c in uncommitted(w.path)? { paths.push(c[3..c.len()].clone()) }
+    let hidden = ignored(w.path)?
+    paths.append_move(changed_settings(repo, w.path, hidden)?)
+    paths.append_move(only_here(repo, w.path, hidden)?)
+    for rel in paths {
+        let state = try {
+            let st = std.sys.Fs.lstat("${w.path}/$rel")?
+            "${st.len} ${st.modified.ns}"
+        } catch { _ => "gone" }
+        out.push("$state\t$rel")
+    }
+    out
+}
+
+/// How `done_at` begins when it refuses because the print isn't the same any more.
+pub const CHANGED: str = "changed since you looked: "
+
+/// Removes the worktree at `path`, shunt's or not. Without `seen` it refuses while work would be lost. With
+/// the print a person was shown, it removes all the same, but only if nothing changed since.
+pub fn done_at(repo: Repo, path: str, seen: Option<Vec<str>>) -> Gone needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    remove_at(repo, path, seen, programs().in_tree(path, false))?
+}
+
+/// The sweep already looked for programs in every tree.
+pub fn sweep_one(repo: Repo, path: str) -> Gone needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    remove_at(repo, path, .None, [])?
+}
+
+priv fn remove_at(repo: Repo, path: str, seen: Option<Vec<str>>, names: Vec<str>) -> Gone needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let print = print_of(repo, tree_at(repo, path)?, names)?
+    let fork = look(repo, tree_at(repo, path)?)?
+    if seen is .Some(before) {
+        let news = changed_since(before, print)
+        if !news.is_empty() { fail Stop { message: "$CHANGED${show_some(news)}" } }
+        return take_away(repo, fork, true, before, false)?
+    }
+    let why = losses(repo, fork, names)?
+    if !why.is_empty() { fail Stop { message: std.text.join(why, ", ") } }
+    take_away(repo, fork, false, print, false)?
+}
+
+/// Merges the worktree at `path` into the main checkout. Returns what it did. The worktree stays.
+pub fn merge_at(repo: Repo, path: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    merge_in(repo, look(repo, tree_at(repo, path)?)?, leaf(path))?
+}
+
+/// The files that keep the worktree at `path` from being merged.
+pub fn clashes_at(repo: Repo, path: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    conflicts(repo, repo.all[0].head, tree_at(repo, path)?.head)?
+}
+
+/// `.env` files in the fork that the main checkout doesn't have in the same form.
+priv fn changed_settings(repo: Repo, path: str, hidden: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { Stop } {
+    let out: Vec<str> = []
+    for rel in hidden {
+        if rel.ends_with("/") || !is_settings(rel) { continue }
+        let same = try { std.sys.Fs.read("$path/$rel")? == std.sys.Fs.read("${repo.main}/$rel")? } catch { _ => false }
+        if !same { out.push(rel.clone()) }
+    }
+    out
+}
+
+priv fn show_only(files: Vec<str>) -> str {
+    "${files.len()} files that git ignores are only here: ${show_some(files)} (if a build makes them: git config --add shunt.rebuilt NAME)"
+}
+
+/// Ignored files that were made or changed in the fork at `path`, but for those a build can make
+/// again. A clone keeps its times, so what nobody touched has the time it has in the main checkout.
+priv fn only_here(repo: Repo, path: str, hidden: Vec<str>) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    if hidden.is_empty() { return [] }
+    let more: Vec<str> = []
+    for name in (git(repo.main, ["config", "--get-all", "shunt.rebuilt"]) ?? "").lines() { more.push(name.clone()) }
+    // git writes this file when it makes the worktree and never again.
+    let own = git(path, ["rev-parse", "--absolute-git-dir"])?.trim()
+    let born = std.sys.Fs.stat("$own/commondir") catch { std.sys.IoError { .. } => fail Stop { message: "can't tell when $path was made" } }
+    let out: Vec<str> = []
+    let left: Vec<str> = []
+    for item in hidden {
+        if item.ends_with("/") { left.push(item[0..item.len() - 1].clone()) }
+        // changed_settings compares these by what's in them. It doesn't look into ignored folders.
+        else if !is_settings(item) { left.push(item.clone()) }
+    }
+    while !left.is_empty() {
+        let rel = left.pop() catch { NotFound => break }
+        if is_rebuilt(leaf(rel), more) { continue }
+        // What can't be read may be work, so it counts.
+        let now = std.sys.Fs.lstat("$path/$rel") catch { _ => { out.push(rel); continue } }
+        if now.kind is .Dir {
+            if exists("$path/$rel/CACHEDIR.TAG")? || exists("$path/$rel/pyvenv.cfg")? { continue }
+            for e in std.sys.Fs.list("$path/$rel") catch { e => fail Stop { message: "$e" } } { left.push("$rel/${e.name}") }
+            continue
+        }
+        let same = try {
+            let was = std.sys.Fs.lstat("${repo.main}/$rel")?
+            // The main checkout may have written its own since. Then only a write in the fork counts.
+            was.modified.ns == now.modified.ns && was.len == now.len || (now.modified.ns < born.modified.ns && now.modified.ns < was.modified.ns)
+        } catch { _ => false }
+        if !same { out.push(rel) }
+    }
+    out.sort()
+    out
+}
+
+/// Files in which merging `theirs` into `ours` conflicts. It only computes, and touches no checkout.
+fn conflicts(repo: Repo, ours: str, theirs: str) -> Vec<str> needs { std.sys.Process } fails { Stop } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["-C", repo.main.clone(), "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", ours.clone(), theirs.clone()]
+    let out = std.sys.Process.run_status(cmd) catch { _ => fail Stop { message: "can't run git" } }
+    if out.status == std.sys.Exit.Code(0) { return [] }
+    if out.status != std.sys.Exit.Code(1) { fail Stop { message: out.stderr.trim() } }
+    let said = split_nul(out.stdout)
+    let files: Vec<str> = []
+    // The tree comes first.
+    for i in 1..said.len() { if !said[i].is_empty() { files.push(said[i].clone()) } }
+    files
+}
+
+/// Merges a fork's branch into the main checkout, then removes the fork. Refuses before it touches
+/// anything if the merge would conflict. Returns lines to show.
+pub fn merge_fork(repo: Repo, name: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { Stop } {
+    let said: Vec<str> = [merge_in(repo, find_fork(repo, name)?, name)?]
+    let gone = done_fork(repo, name, false) catch { Stop { message } => fail Stop { message: "${said[0]}, but $message" } }
+    said.append_move(move gone)
+    said
+}
+
+priv fn merge_in(repo: Repo, fork: Fork, name: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let branch = fork.tree.branch.clone()
+    let into = repo.all[0].branch.clone()
+    if branch.is_empty() { fail Stop { message: "'$name' isn't on a branch, so there's nothing to merge" } }
+    if into.is_empty() { fail Stop { message: "the main checkout isn't on a branch" } }
+    if fork.dirty > 0 { fail Stop { message: "'$name' has ${fork.dirty} files that aren't committed. commit them first" } }
+    if holds(repo.main, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]) { fail Stop { message: "the main checkout is in the middle of a merge" } }
+    if holds(repo.main, ["merge-base", "--is-ancestor", fork.tree.head.clone(), repo.all[0].head.clone()]) || landed(repo, fork.tree, false) { return "$into has all of $branch already" }
+    let (files, hidden) = in_the_way(repo.main, repo.all[0].head, fork.tree.head)?
+    if !files.is_empty() || !hidden.is_empty() { fail Stop { message: way_words(into, branch, files, hidden) } }
+    let clash = conflicts(repo, repo.all[0].head, fork.tree.head)?
+    if !clash.is_empty() && landed(repo, fork.tree, true) {
+        fail Stop { message: "$into took the changes before, but $branch conflicts with it now. nothing was changed. to remove the fork: shunt done $name" }
+    }
+    if !clash.is_empty() { fail Stop { message: "$branch conflicts with $into in ${std.text.join(clash, ", ")}. nothing was changed. in the fork: git merge $into" } }
+    let _ = git(repo.main, ["merge", "--quiet", "--no-edit", "refs/heads/$branch"]) catch { Stop { message } => {
+        // A hook can stop it halfway. It wasn't in a merge before, so this one is ours to undo.
+        let _ = git(repo.main, ["merge", "--abort"]) catch { Stop { .. } => "" }
+        fail Stop { message: "git couldn't merge $branch into $into. $message" }
+    } }
+    "merged $branch into $into"
+}
+
+/// What `git config shunt.build` says to run after a merge, or nothing.
+pub fn build_line(repo: Repo) -> str needs { std.sys.Process } { (git(repo.main, ["config", "--get", "shunt.build"]) ?? "").trim() }
+
+/// Runs what `git config shunt.build` says in the main checkout, so the next fork starts with
+/// everything built. Its output goes to the terminal. Returns whether there was something to run.
+pub fn build_main(repo: Repo) -> bool needs { std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let line = build_line(repo)
+    if line.is_empty() { return false }
+    std.sys.Stdio.eprintln("building ${repo.main}: $line")
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", "exec 1>&2\n$line"]
+    cmd.cwd = repo.main.clone()
+    // stdout carries paths only.
+    cmd.stderr = .Inherit
+    let out = std.sys.Process.run_status(cmd) catch { e => fail Stop { message: "can't run sh: $e" } }
+    if out.status != std.sys.Exit.Code(0) { fail Stop { message: "the build of the main checkout failed" } }
+    true
+}
+
+/// A fork that `clean_forks` looked at.
+pub struct Swept {
+    pub path: str
+    pub name: str
+    /// Why it stays. Empty when it can go.
+    pub why: str
+    pub own: Option<u64>
+}
+
+/// The forks, each with why it can't go yet. One can go when its branch has work of its own, the
+/// main checkout has all of it, and nothing in the fork would be lost.
+pub fn sweep(repo: Repo) -> Vec<Swept> needs { std.sys.Process, std.sys.Fs, std.os.Libc, Disk, std.tasks.Tasks } fails { Stop } {
+    let trees = worktrees(repo, false)?
+    if trees.is_empty() { return [] }
+    let (sizes, found) = scope {
+        let sizes = fork { measure(repo) }
+        let found = try read_trees(repo, trees)
+        (std.tasks.Task.join_ok(move sizes), found)
+    }
+    let out: Vec<Swept> = []
+    let held = found?
+    for h in move held {
+        let f = h.facts
+        out.push(Swept { name: if f.branch.is_empty() { leaf(f.path) } else { f.branch.clone() }, path: f.path.clone(), why: f.kept.clone(), own: size_at(repo, sizes, f.path) })
+    }
+    out
+}
+
+/// Why a worktree is kept though it holds nothing.
+pub const UNKNOWN: str = "shunt can't tell if it's finished"
+pub const UNBEGUN: str = "it has no commits yet"
+pub const UNMERGED: str = "it isn't merged"
+
+/// Why the work on a worktree's branch isn't over, as far as git knows. Empty when it is.
+priv fn unfinished(began: str, w: Worktree, dirty: u64, merged: bool) -> str {
+    if dirty > 0 { return "$dirty files aren't committed" }
+    if !w.begun() { return UNBEGUN }
+    if began.is_empty() || began == "true" { return UNKNOWN }
+    if began == w.head { return UNBEGUN }
+    if !merged { return UNMERGED }
+    ""
+}
+
+/// Why a worktree with finished work stays: ignored files that are only there.
+priv fn why_left(changed: Vec<str>, only: Vec<str>) -> str {
+    if !changed.is_empty() { return "${changed[0]} differs from the main checkout" }
+    if only.is_empty() { "" } else { show_only(only) }
+}

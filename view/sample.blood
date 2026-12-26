@@ -1,0 +1,87 @@
+/// Made-up repos, for `--sample`, the pictures and the tests. Nothing here is on a disk.
+namespace shunt.view
+
+const HOUR: u64 = 3600
+const MB: u64 = 1_000_000
+
+priv fn made(repo: str, branch: str, weight: (u64, u64, u64), apart: (u64, u64), own: u64, last: u64, subject: str, files: Vec<str>, some: Vec<str>) -> Tree {
+    let holds = weight.0 + weight.1 + weight.2 > 0
+    Tree { path: "$repo.shunt/${std.text.replace(branch, "/", "-")}", branch: branch.clone(), head: "9c1e0b2", why: if holds { .Holds } else { .CanGo }, dirty: weight.0, alone: weight.1, only: weight.2, files: [f.clone() for f in files], some: [f.clone() for f in some], ahead: apart.0, behind: apart.1, last, subject: subject.clone(), own: .Some(own * MB) }
+}
+
+priv fn read(home: str, path: str, move trees: Vec<Tree>) -> Heart { Heart { path: "$home/$path", name: leaf(path), trees, stand: .Read, here: ["main", "gift-cards"], far: ["spring-sale"] } }
+
+/// The repos of a made-up shop. `now` is the time in Unix seconds.
+pub fn sample(now: u64) -> State {
+    let home = "/Users/you"
+    let shop = "$home/code/storefront"
+    let cdn = made(shop, "agent/image-cdn", (0, 2, 0), (2, 31), 2300, now - 144 * HOUR, "serve product images from the edge", [], [])
+    cdn.ours = false
+    cdn.goes = false
+    cdn.path = "$home/.claude/worktrees/agent-image-cdn"
+    let bill = "$home/code/billing-api"
+    let pipe = "$home/work/data-pipeline"
+    let hearts: Vec<Heart> = [
+        read(home, "code/storefront", [
+            made(shop, "checkout-redesign", (3, 4, 12), (4, 2), 1900, now - 2 * HOUR, "move the address form into its own step", ["src/checkout/address.tsx", "src/checkout/step.tsx", "test/address.test.ts"], ["seed/orders.sqlite", "notes/checkout.md", ".env", "renders/step-1.png"])
+            made(shop, "search-ranking", (0, 7, 0), (7, 11), 640, now - 24 * HOUR, "rank by margin when two scores tie", [], [])
+            made(shop, "fix/cart-rounding", (1, 1, 0), (1, 0), 88, now - 1200, "round once, at the total", ["src/cart/total.ts"], [])
+            move cdn
+            made(shop, "upgrade-react", (0, 0, 0), (0, 14), 4100, now - 216 * HOUR, "react 19", [], [])
+            made(shop, "fix/footer-links", (0, 0, 0), (0, 3), 71, now - 72 * HOUR, "point the footer at the new help pages", [], [])
+        ])
+        read(home, "code/billing-api", [
+            made(bill, "invoices-v2", (0, 5, 1), (5, 0), 3200, now - 4 * HOUR, "number invoices per customer", [], ["fixtures/2025.sqlite"])
+            made(bill, "retry-webhooks", (6, 0, 0), (0, 0), 1100, now - 5 * HOUR, "wait longer after each try", ["src/retry.ts", "src/queue.ts"], [])
+            made(bill, "old-tax-rules", (0, 0, 0), (0, 9), 5000, now - 300 * HOUR, "tax rules of last year", [], [])
+        ])
+        read(home, "code/mobile-app", [
+            made("$home/code/mobile-app", "offline-mode", (0, 3, 0), (3, 0), 900, now - 7 * HOUR, "keep the cart without a network", [], [])
+            made("$home/code/mobile-app", "new-icons", (0, 0, 0), (0, 2), 210, now - 90 * HOUR, "new icons", [], [])
+        ])
+        read(home, "work/design-tokens", [made("$home/work/design-tokens", "dark-theme", (2, 0, 0), (0, 0), 12, now - 3 * HOUR, "name the grays", ["tokens/dark.json", "tokens/light.json"], [])])
+        read(home, "work/infra", [made("$home/work/infra", "eu-region", (0, 1, 0), (1, 0), 40, now - 30 * HOUR, "a second region", [], [])])
+        read(home, "work/data-pipeline", [
+            made(pipe, "dedupe", (0, 0, 0), (0, 4), 1400, now - 100 * HOUR, "drop the same row twice", [], [])
+            made(pipe, "try-duckdb", (0, 0, 0), (0, 7), 2200, now - 200 * HOUR, "try duckdb", [], [])
+        ])
+    ]
+    for n in ["blog", "docs-site", "dotfiles", "email-templates", "feature-flags", "fonts", "landing-page", "linter-rules", "load-tests", "notes", "onboarding", "playground", "pricing-page", "prototypes", "release-bot", "scripts", "status-page", "support-tools", "translations", "ui-kit", "vendor-mocks", "website-2023", "wiki", "zsh-theme"] { hearts.push(read(home, "code/$n", [])) }
+    State { hearts, home, looking: false, looked: now, wall: now }
+}
+
+/// What the app would tell after `o`, had the made-up repos been there. The sample runs on it.
+pub fn State.pretend(s: State, o: Order) -> Option<News> {
+    match o {
+        .Look => .Some(.Looked { skipped: 0, at: s.wall })
+        .Make { repo, name } => {
+            let h: view Heart = s.hearts[s.index(repo) ?? return .None]
+            let trees = [t.clone() for t in h.trees]
+            let t = made(repo, name, (0, 0, 0), (0, 0), 4, s.wall, h.name, [], [])
+            t.why = .New
+            trees.push(move t)
+            .Some(.Read { path: repo.clone(), into: h.into.clone(), trees, here: [], far: [] })
+        }
+        .Merge { repo, tree } => {
+            let h: view Heart = s.hearts[s.index(repo) ?? return .None]
+            let t: view Tree = h.trees[h.trees.find_index({ t => t.path == tree }) ?? return .None]
+            .Some(.Merged { repo: repo.clone(), tree: tree.clone(), line: "merged ${t.name()} into ${h.into}, removed it and its branch.", stays: if t.only > 0 { "it holds ignored files" } else { "" }, copy: t.head.clone() })
+        }
+        .Weigh { repo, tree } => {
+            let h: view Heart = s.hearts[s.index(repo) ?? return .None]
+            .Some(.Weighed { repo: repo.clone(), tree: h.trees[h.trees.find_index({ t => t.path == tree }) ?? return .None].clone(), print: [], changed: "" })
+        }
+        .Remove { repo, tree, .. } => .Some(.Removed { repo: repo.clone(), tree: tree.clone(), line: "removed ${leaf(tree)}.", copy: "9c1e0b2" })
+        .Sweep { repo, trees } => .Some(.Swept { repo: repo.clone(), gone: [t.clone() for t in trees], lines: ["removed ${count(trees.len(), "worktree and its branch", "worktrees and their branches")}."], copy: "" })
+        _ => .None
+    }
+}
+
+/// Answers an order with made-up news, for `--sample`.
+pub fn State.invent(mut s: State, o: Order) {
+    if o is .Ask { id, .. } { s.told(id, .Text("these repos are made up, so nobody asked Claude. in the real window the answer stands here.")); s.told(id, .End { ok: true, words: "" }); return }
+    if o is .Mend { id, tree, .. } { s.told(id, .Text("nothing is in the way.")); s.told(id, .Offer { label: "merge ${leaf(tree)}", deed: .Merge(tree.clone()) }); s.told(id, .End { ok: true, words: "" }); return }
+    let news = s.pretend(o) ?? return
+    s.hear(move news)
+    if o is .Make { repo, name } { s.hear(.Made { repo: repo.clone(), tree: made(repo, name, (0, 0, 0), (0, 0), 0, 0, "", [], []).path, line: "made $name in 6.4 s." }) }
+}

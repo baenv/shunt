@@ -1,0 +1,47 @@
+#!/bin/sh
+# Stops what doesn't belong in a public repo and gitleaks doesn't look for.
+#   guard staged     what the next commit adds
+#   guard all        every tracked file, and the message of every commit
+#   guard message F  one message, in the file F
+set -u
+bad=0
+stop() { printf 'guard: %s\n' "$1" >&2; printf '%s\n' "$2" | cut -c1-200 | sed 's/^/  /' >&2; bad=1; }
+
+# Notes and settings of one person's tools, and files that hold keys.
+files='(^|/)(CLAUDE|AGENTS|GEMINI|PROGRESS)(\.local)?\.md$|(^|/)(\.claude|\.codex|\.cursor|\.wrangler|tasks|specs)/|(^|/)\.env($|\.)|\.(pem|key|p12|mobileprovision)$'
+# A real home folder (the made-up ones are /Users/you), and mail addresses at the big hosts.
+words='/Users/[A-Za-z0-9._-]+|/home/[a-z][a-z0-9._-]+/|[A-Za-z0-9._%+-]+@(gmail|googlemail|outlook|hotmail|icloud|yahoo|proton|protonmail|me)\.[a-z]+'
+made_up='/Users/you$|/home/(you|runner)/$'
+trailers='^(co-authored-by:.*(claude|codex|cursor|copilot|anthropic|openai)|claude-session:|generated with )|claude\.ai/code/session'
+
+names() { hit=$(grep -E "$files"); [ -z "$hit" ] || stop "these files stay out of the repo" "$hit"; }
+message() { hit=$(grep -iE "$trailers"); [ -z "$hit" ] || stop "take these lines out of the message" "$hit"; }
+text() { hit=$(grep -oE "$words" | grep -vE "$made_up"); [ -z "$hit" ] || stop "$1 names a person or a home folder" "$hit"; }
+
+case "${1:-}" in
+  staged)
+    names <<X
+$(git diff --cached --name-only --diff-filter=d)
+X
+    text "what you add" <<X
+$(git diff --cached --no-color --no-ext-diff -U0 -- . ':!.githooks/guard' | grep -E '^\+' | grep -vE '^\+\+\+ ')
+X
+    case "$(git config user.email)" in
+      *@users.noreply.github.com) ;;
+      *) echo "guard: this commit will show your mail address to everybody. GitHub has one that hides it: github.com/settings/emails" >&2 ;;
+    esac ;;
+  all)
+    names <<X
+$(git ls-files)
+X
+    text "a file" <<X
+$(git grep -hIoE "$words" -- . ':!.githooks/guard')
+X
+    message <<X
+$(git log --format=%B)
+X
+    ;;
+  message) message <"$2" ;;
+  *) echo "usage: guard staged | all | message FILE" >&2; exit 2 ;;
+esac
+exit $bad

@@ -1,0 +1,302 @@
+/// What keeps a worktree from being merged, and settling it without touching the main checkout.
+namespace shunt
+
+/// What stands between a worktree's branch and the main checkout.
+@derive(Eq) pub enum Snag {
+    Nothing
+    /// Files in the worktree that aren't committed.
+    Unsaved(Vec<str>)
+    /// Files in the main checkout that aren't committed and that the merge would change. `hidden` are those git ignores.
+    Blocked { files: Vec<str>, hidden: Vec<str> }
+    /// Files both sides changed in the same place.
+    Clash(Vec<str>)
+}
+
+/// A copy of a worktree with main merged in, where conflicts are settled.
+pub struct Scratch {
+    pub at: str
+    /// The commit the worktree was on, and what the merge is called.
+    pub head: str
+    title: str
+    /// Files with a conflict. In `whole` git left no marks, such as a file one side deleted, so somebody has to choose.
+    pub files: Vec<str>
+    pub whole: Vec<str>
+}
+
+/// Which version of a file with a conflict stays: the worktree's, main's, none, or the file as it now is.
+@derive(Copy, Eq) pub enum Choice { Fork, Main, Gone, Kept }
+
+const SCRATCH: str = ".mend-"
+
+/// Whether `path` is a scratch copy, which is nobody's worktree.
+fn is_scratch(path: str) -> bool { leaf(path).starts_with(SCRATCH) }
+
+priv fn changes(dir: str, filter: str, from: str, to: str) -> Vec<str> needs { std.sys.Process } fails { Stop } {
+    split_nul(git(dir, ["diff", "--name-only", "--no-renames", "--no-ext-diff", "-z", filter.clone(), from.clone(), to.clone(), "--"])?)
+}
+
+/// Files at `dir`, whose commit is `head`, that merging `other` would write over although git doesn't have them as they are:
+/// first those with changes that aren't committed, then those git ignores.
+fn in_the_way(dir: str, head: str, other: str) -> (Vec<str>, Vec<str>) needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let base = git(dir, ["merge-base", head.clone(), other.clone()])?.trim()
+    let touched = changes(dir, "--diff-filter=ACDMRTUXB", base, other)?
+    let (files, hidden): (Vec<str>, Vec<str>) = ([], [])
+    // For a merge that isn't a mere step forward, git wants nothing staged at all.
+    let forward = base == head
+    for c in uncommitted(dir)? {
+        let rel = c[3..c.len()].clone()
+        let staged = c.byte(0) != ' ' && c.byte(0) != '?'
+        if touched.contains(rel) || (staged && !forward) || touched.any({ t => is_within(t, rel) || is_within(rel, t) }) { files.push(rel) }
+    }
+    // git writes over an ignored file without a word.
+    for rel in changes(dir, "--diff-filter=A", base, other)? {
+        if files.contains(rel) { continue }
+        let at = covered(dir, head, rel)?
+        if !at.is_empty() && !hidden.contains(at) && !files.any({ f => is_within(f, rel) || is_within(f, at) || f == at }) { hidden.push(at) }
+    }
+    (files, hidden)
+}
+
+/// What git would destroy at `dir`, whose commit is `head`, by putting a new file at `rel`, or nothing: a file that is
+/// there already, one that stands where a folder has to be, or a folder with files git doesn't have.
+priv fn covered(dir: str, head: str, rel: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let end: u64 = 0
+    while end < rel.len() {
+        end += 1
+        while end < rel.len() && rel.byte(end) != '/' { end += 1 }
+        let at = rel[0..end].clone()
+        let kind = std.sys.Fs.lstat("$dir/$at") catch { _ => return if exists("$dir/$at")? { at } else { "" } }
+        let folder = kind.kind is .Dir
+        if folder && end < rel.len() { continue }
+        let known = (git(dir, ["cat-file", "-t", "$head:$at"]) ?? "").trim()
+        // A file where git has a folder isn't the one git keeps.
+        if known.is_empty() || !folder && known == "tree" { return at }
+        // git has it, and keeps it in its history. In a folder there may be more.
+        if folder && !git(dir, ["--literal-pathspecs", "ls-files", "--others", "-z", "--", at.clone()])?.is_empty() { return at }
+        return ""
+    }
+    ""
+}
+
+fn way_words(into: str, branch: str, files: Vec<str>, hidden: Vec<str>) -> str {
+    let out: Vec<str> = []
+    if !files.is_empty() { out.push("$into has changes that aren't committed in ${if files.len() == 1 { "a file" } else { "${files.len()} files" }} the merge needs: ${std.text.join(files, ", ")}. commit them there first") }
+    if !hidden.is_empty() { out.push("$branch brings ${std.text.join(hidden, ", ")}, which the main checkout has too, ignored by git. the merge would write over it, so move it away first") }
+    std.text.join(out, ". ")
+}
+
+/// Works out what keeps the worktree at `path` from being merged.
+pub fn snag(repo: Repo, path: str) -> Snag needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let w = tree_at(repo, path)?
+    if w.branch.is_empty() { fail Stop { message: "it isn't on a branch, so there's nothing to merge" } }
+    let open = uncommitted(path)?
+    if !open.is_empty() { return .Unsaved([c[3..c.len()].clone() for c in open]) }
+    if holds(repo.main, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]) { fail Stop { message: "the main checkout is in the middle of a merge. finish that one first" } }
+    let (files, hidden) = in_the_way(repo.main, repo.all[0].head, w.head)?
+    if !files.is_empty() || !hidden.is_empty() { return .Blocked { files, hidden } }
+    let clash = conflicts(repo, repo.all[0].head, w.head)?
+    if clash.is_empty() { .Nothing } else { .Clash(clash) }
+}
+
+/// A git command about exactly these files, whatever signs their names have.
+priv fn on_files(words: Vec<str>, files: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = ["--literal-pathspecs"]
+    for w in words { out.push(w.clone()) }
+    out.push("--")
+    for f in files { out.push(f.clone()) }
+    out
+}
+
+/// Commits `files` of the checkout at `dir`, and nothing else that isn't committed there.
+priv fn commit_only(dir: str, files: Vec<str>, message: str) needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let open = uncommitted(dir)?
+    let new: Vec<str> = []
+    if files.is_empty() { fail Stop { message: "there is nothing to commit" } }
+    if files.find({ f => "/$f".contains("/.git/") }) is .Some(f) { fail Stop { message: "a repository of its own is in there (${f[0..f.find(".git/") ?? 0]}), which git can't commit here" } }
+    for f in files {
+        let line = open.find_index({ c => c[3..c.len()] == f }) ?? { fail Stop { message: "$f has changed since. look again" } }
+        if open[line].starts_with("??") { new.push(f.clone()) }
+        // `--only` takes a file from the disk, so it would put back an `.env` that git was just told to forget.
+        if open.any({ c => c.starts_with("D") && c[3..c.len()] == f }) && exists("$dir/$f")? { fail Stop { message: "git was told to forget $f, which is still there, and this would put it back. commit that one by hand" } }
+    }
+    for c in unseen_changes(dir)? { if files.contains(c[3..c.len()].clone()) { fail Stop { message: "git was told not to look at ${c[3..c.len()]}, so its changes weren't shown. commit that one by hand" } } }
+    // git only commits files it has heard of. It isn't told more than that they are there, so that what was staged by
+    // hand stays as it was if a hook says no.
+    if !new.is_empty() { let _ = git(dir, on_files(["add", "--intent-to-add"], new))? }
+    let _ = git(dir, on_files(["commit", "--quiet", "-m", message.clone(), "--only"], files)) catch { Stop { message } => {
+        if !new.is_empty() { let _ = holds(dir, on_files(["reset", "--quiet"], new)) }
+        fail Stop { message: "git didn't commit. $message" }
+    } }
+}
+
+/// Commits `files` in the main checkout. Its other changes stay as they are.
+pub fn save_main(repo: Repo, files: Vec<str>, message: str) needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    if holds(repo.main, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]) { fail Stop { message: "the main checkout is in the middle of a merge" } }
+    commit_only(repo.main, if files.is_empty() { unsaved(repo.main)? } else { files.clone() }, message)?
+}
+
+/// What isn't committed in the checkout at `path`, each file once.
+pub fn unsaved(path: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { Stop } { [c[3..c.len()].clone() for c in uncommitted(path)?] }
+
+/// Commits `files` in the worktree at `path`, all that wasn't committed when the person was asked.
+pub fn save_tree(repo: Repo, path: str, files: Vec<str>, message: str) needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let _ = tree_at(repo, path)?
+    commit_only(path, files, message)?
+}
+
+/// Makes a scratch copy of the worktree at `path` and merges main into it. `id` begins with the time in milliseconds.
+pub fn scratch(repo: Repo, path: str, id: u64) -> Scratch needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let w = tree_at(repo, path)?
+    if w.branch.is_empty() { fail Stop { message: "it isn't on a branch" } }
+    // One that a crash left is older than any that is at work.
+    for old in repo.all {
+        let made = if is_scratch(old.path) && (std.path.parent(old.path) ?? "") == repo.home { std.text.parse_u64(leaf(old.path)[SCRATCH.len()..leaf(old.path).len()].clone()) ?? id } else { id }
+        if made + 43_200_000 < id { drop_scratch(repo, old.path) }
+    }
+    let at = "${repo.home}/$SCRATCH$id"
+    let _ = git(repo.main, quiet_hooks(["worktree", "add", "--quiet", "--detach", at.clone(), w.head.clone()])) catch { Stop { message } => { drop_scratch(repo, at); fail Stop { message: "git couldn't make a scratch copy. $message" } } }
+    let title = "Merge ${into_of(repo)} into ${w.branch}"
+    try {
+        let _ = holds(at, quiet_hooks(["-c", "merge.conflictStyle=zdiff3", "merge", "--quiet", "--no-commit", "--no-ff", repo.all[0].head.clone()]))
+        if !holds(at, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]) { fail Stop { message: "git couldn't begin the merge" } }
+        let files = split_nul(git(at, ["diff", "--name-only", "--diff-filter=U", "-z"])?)
+        let whole = [f.clone() for f in files if !marked(at, f)]
+        Scratch { at, head: w.head.clone(), title, files, whole }
+    } catch { Stop { message } => { drop_scratch(repo, at); fail Stop { message: message.clone() } } }
+}
+
+/// `args` for a git that runs no hooks. A repo can keep its hooks among its files, and in a scratch copy Claude may
+/// have changed those, so nothing there runs before a person has pressed a button.
+priv fn quiet_hooks(args: Vec<str>) -> Vec<str> { let out: Vec<str> = ["-c", "core.hooksPath=/dev/null"]; for a in args { out.push(a.clone()) }; out }
+
+/// Whether the file `f` at `dir` still has one of the marks git puts around a conflict. A line of `=` alone may be a heading.
+priv fn marked(dir: str, f: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let bytes = std.sys.Fs.read("$dir/$f") catch { _ => return false }
+    // A repo can ask for longer marks.
+    let said = (git(dir, ["check-attr", "conflict-marker-size", "--", f.clone()]) ?? "").trim()
+    let words = std.text.split(said, " ")
+    let size = std.text.parse_u64(words[words.len() - 1]) ?? 7
+    for sign in ["<", "|", ">"] {
+        let mark = ""
+        for _ in 0..std.num.clamp(size, 1, 200) { mark.push(sign) }
+        mark.push(" ")
+        if std.bytes.starts_with(bytes, mark) || std.bytes.find(bytes, 0, bytes.len(), "\n$mark") < bytes.len() { return true }
+    }
+    false
+}
+
+/// Files that were changed in the scratch copy though they had no conflict.
+pub fn strayed(s: Scratch) -> Vec<str> needs { std.sys.Process } fails { Stop } {
+    let out = [f.clone() for f in split_nul(git(s.at, ["diff", "--name-only", "--no-ext-diff", "-z"])?) if !s.files.contains(f)]
+    for f in split_nul(git(s.at, ["ls-files", "--others", "--exclude-standard", "-z"])?) { out.push(f.clone()) }
+    out
+}
+
+/// Files whose conflict isn't settled yet, given what was chosen for some.
+pub fn unsettled(s: Scratch, chosen: Vec<(str, Choice)>) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    [f.clone() for f in s.files if !chosen.any({ c => c.0 == f && !(c.1 is .Kept && marked(s.at, f)) }) && (s.whole.contains(f) || marked(s.at, f))]
+}
+
+/// Commits what was settled in the scratch copy and moves the worktree at `path` on to it. Returns the new commit. git
+/// refuses if the worktree has moved or a file in it is in the way.
+pub fn land(repo: Repo, path: str, s: Scratch, chosen: Vec<(str, Choice)>) -> str needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let left = unsettled(s, chosen)
+    if !left.is_empty() { fail Stop { message: "there is still a conflict in ${std.text.join(left, ", ")}" } }
+    for c in chosen {
+        if !s.files.contains(c.0) || c.1 is .Kept { continue }
+        let side = if c.1 is .Fork { "--ours" } else { "--theirs" }
+        // A side that deleted the file has nothing to check out.
+        let there = !(c.1 is .Gone) && holds(s.at, ["--literal-pathspecs", "checkout", "--quiet", side, "--", c.0.clone()])
+        if !there { let _ = git(s.at, ["--literal-pathspecs", "rm", "--quiet", "--force", "--ignore-unmatch", "--", c.0.clone()])? }
+    }
+    let _ = git(s.at, ["add", "-A"])?
+    let _ = git(s.at, quiet_hooks(["commit", "--quiet", "-m", s.title.clone()])) catch { Stop { message } => fail Stop { message: "git didn't commit it. $message" } }
+    let to = git(s.at, ["rev-parse", "HEAD"])?.trim()
+    let now = tree_at(open_repo_at(repo.main)?, path)?
+    if now.head != s.head { fail Stop { message: "there are new commits in ${now.branch} since. resolve it again" } }
+    let (files, hidden) = in_the_way(path, now.head, to)?
+    if !files.is_empty() || !hidden.is_empty() { fail Stop { message: "files changed meanwhile that main changes too: ${std.text.join(files, ", ")}${std.text.join(hidden, ", ")}. commit or move them, then resolve it again" } }
+    let _ = git(path, quiet_hooks(["merge", "--quiet", "--ff-only", to.clone()]))?
+    to
+}
+
+/// Removes a scratch copy.
+pub fn drop_scratch(repo: Repo, at: str) needs { std.sys.Process } {
+    if !is_scratch(at) { return }
+    let _ = holds(repo.main, ["worktree", "remove", "--force", at.clone()])
+}
+
+/// Takes the worktree at `path` back from the commit `to` that landed to the one before it. Only if nothing happened since.
+pub fn unland(repo: Repo, path: str, from: str, to: str) needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let w = tree_at(repo, path)?
+    if w.head != to { fail Stop { message: "${w.branch} has moved on since, so it stays" } }
+    if !uncommitted(path)?.is_empty() { fail Stop { message: "there are files that aren't committed, so it stays" } }
+    for rel in changes(path, "--diff-filter=A", to, from)? {
+        let at = covered(path, to, rel)?
+        if !at.is_empty() { fail Stop { message: "$at would come back and write over the one that is there now. move it away first" } }
+    }
+    let _ = git(path, ["reset", "--quiet", "--keep", from.clone()])?
+}
+
+/// The first `most` bytes of `text`, cut between letters.
+priv fn part(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let n = most
+    while n > 0 && (text.byte(n) & 0xC0) == 0x80 { n -= 1 }
+    "${text[0..n]}\n(cut here, ${text.len() - n} bytes more)"
+}
+
+/// What somebody needs to know about the worktree at `path` to talk about it: its commits, what it changes, what isn't committed.
+pub fn story(repo: Repo, path: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let w = tree_at(repo, path)?
+    let main = repo.all[0].head.clone()
+    let into = into_of(repo)
+    let out = "Commits $into lacks:\n${part(git(path, ["log", "--oneline", "--no-decorate", "-n", "30", "$main..HEAD"]) ?? "", 4000)}\nCommits of $into it lacks:\n${part(git(path, ["log", "--oneline", "--no-decorate", "-n", "20", "HEAD..$main"]) ?? "", 3000)}\nFiles it changes:\n${part(git(path, ["diff", "--stat=100", "--no-ext-diff", "$main...HEAD"]) ?? "", 4000)}\n"
+    let open = uncommitted(path)?
+    if !open.is_empty() {
+        out.push("Files that aren't committed, with git's two letters:\n${part(std.text.join(open, "\n"), 4000)}\n")
+        if w.begun() { out.push("Their changes:\n${part(git(path, ["--no-optional-locks", "diff", "--no-ext-diff", "--no-textconv", "HEAD", "--", ".", ":(exclude,glob)**/.env*"]) ?? "", 24000)}\n") }
+    }
+    let there = [c.clone() for c in uncommitted(repo.main)?]
+    if !there.is_empty() { out.push("Files that aren't committed in the main checkout:\n${part(std.text.join(there, "\n"), 4000)}\n") }
+    out
+}
+
+/// Whether the file at `rel` is in a repository inside the one at `dir`. The address in its `.git/config` may hold a password.
+priv fn in_own_repo(dir: str, rel: str) -> bool needs { std.sys.Fs } fails { Stop } {
+    for i in 1..rel.len() { if rel.byte(i) == '/' && exists("$dir/${rel[0..i]}/.git")? { return true } }
+    false
+}
+
+/// The changes of `files` in the checkout at `dir` that aren't committed, and its last commits. Never what is in an `.env`.
+pub fn changes_in(dir: str, files: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let shown = [f.clone() for f in files if !is_settings(f)]
+    let out = "Last commits:\n${part(git(dir, ["log", "--format=%s", "-n", "12"]) ?? "", 2000)}\nFiles:\n${part(std.text.join(files, "\n"), 4000)}\n"
+    if !shown.is_empty() { out.push("Changes:\n${part(git(dir, on_files(["--no-optional-locks", "diff", "--no-ext-diff", "--no-textconv", "HEAD"], shown)) ?? "", 24000)}\n") }
+    // git's diff leaves out new files.
+    let left: u64 = 12000
+    for c in uncommitted(dir)? {
+        let f = c[3..c.len()].clone()
+        if !c.starts_with("??") || !shown.contains(f) || left < 1000 || in_own_repo(dir, f)? { continue }
+        // A link may lead to an `.env`, and a large file is no text.
+        let is = std.sys.Fs.lstat("$dir/$f") catch { _ => continue }
+        if !(is.kind is .File) || is.len > 200_000 { continue }
+        let text = std.sys.Fs.read_text("$dir/$f") ?? continue
+        let some = part(text, std.num.min(left, 3000))
+        left -= std.num.min(some.len(), left)
+        out.push("New file $f:\n$some\n")
+    }
+    out
+}
+
+/// What each side did to the files with a conflict.
+pub fn sides(repo: Repo, s: Scratch) -> str needs { std.sys.Process } {
+    let main = repo.all[0].head.clone()
+    let out = ""
+    for f in s.files {
+        let ours = git(s.at, ["--literal-pathspecs", "log", "--format=%h %s", "-n", "8", "$main..${s.head}", "--", f.clone()]) ?? ""
+        let theirs = git(s.at, ["--literal-pathspecs", "log", "--format=%h %s", "-n", "8", "${s.head}..$main", "--", f.clone()]) ?? ""
+        out.push("$f${if s.whole.contains(f) { " (no marks: choose a version)" } else { "" }}\n  the worktree's commits:\n${part(ours, 1200)}  main's commits:\n${part(theirs, 1200)}")
+    }
+    out
+}

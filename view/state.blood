@@ -1,0 +1,597 @@
+/// What the window knows, and what a press or a piece of news changes. It asks for things in `State.out`, and the
+/// app does them. See `docs/design.md`.
+namespace shunt.view
+
+/// Who sees the window: whoever works in it, whoever works in another app beside it, or nobody.
+@derive(Copy, Eq) pub enum Sight { Front, Beside, Hidden }
+
+/// Why `shunt clean` keeps a worktree, or that it doesn't. The app asks shunt. This package never works it out.
+@derive(Copy, Eq, Show) pub enum Why { CanGo, New, Unmerged, Unsure, Holds }
+
+/// A worktree.
+@derive(Eq) pub struct Tree {
+    pub path: str
+    /// Empty when it has no branch.
+    pub branch: str
+    pub head: str = ""
+    /// Whether shunt made it, and whether its branch goes with it.
+    pub ours: bool = true
+    pub goes: bool = true
+    pub why: Why
+    pub busy: str = ""
+    pub landed: bool = false
+    pub dirty: u64 = 0
+    pub alone: u64 = 0
+    pub only: u64 = 0
+    pub files: Vec<str> = []
+    pub some: Vec<str> = []
+    /// Why nobody should remove it, not even after a question. Empty when nothing stands in the way.
+    pub bars: str = ""
+    pub ahead: u64 = 0
+    pub behind: u64 = 0
+    pub last: u64 = 0
+    pub subject: str = ""
+    pub own: Option<u64> = .None
+    /// The first commits that are nowhere else, read when a question is asked.
+    pub lone: Vec<str> = []
+}
+
+pub fn Tree.name(t: Tree) -> str { if t.branch.is_empty() { leaf(t.path) } else { t.branch.clone() } }
+fn Tree.weight(t: Tree) -> u64 { t.dirty + t.alone + t.only }
+pub fn Tree.holds(t: Tree) -> bool { t.weight() > 0 }
+pub fn Tree.can_go(t: Tree) -> bool { t.why is .CanGo }
+/// Commits that go with it. A branch that stays keeps its own.
+fn Tree.lost(t: Tree) -> u64 { if t.goes || t.branch.is_empty() { t.alone } else { 0 } }
+
+@derive(Eq) pub enum Stand { Waiting, Read, Broken(str) }
+
+/// A repo.
+pub struct Heart {
+    pub path: str
+    pub name: str
+    /// The branch the main checkout has open.
+    pub into: str = "main"
+    pub trees: Vec<Tree> = []
+    pub stand: Stand = .Waiting
+    /// Branches here and on a remote, for the hint beside a new name.
+    pub here: Vec<str> = []
+    pub far: Vec<str> = []
+    /// It isn't on the disk any more, and only its open page keeps it here.
+    gone: bool = false
+}
+
+pub fn Heart.held(h: Heart) -> u64 { h.trees.count { t => t.holds() } }
+pub fn Heart.going(h: Heart) -> u64 { h.trees.count { t => t.can_go() } }
+fn Heart.weight(h: Heart) -> u64 { let n: u64 = 0; for t in h.trees { n += t.weight() }; n }
+fn Heart.broken(h: Heart) -> bool { h.stand is .Broken(_) }
+/// Whether it stands with the large ones.
+fn Heart.large(h: Heart) -> bool { h.broken() || !h.trees.is_empty() }
+
+/// What the window wants done.
+@derive(Eq) pub enum Order {
+    /// Read this repo now and again until `Shut`.
+    Open(str), Shut
+    Make { repo: str, name: str }
+    Merge { repo: str, tree: str }
+    /// Read a worktree with a print of all that removing it would lose.
+    Weigh { repo: str, tree: str }
+    /// Without `seen` only if nothing is lost. With the print the person was shown, only if it's still the same.
+    Remove { repo: str, tree: str, seen: Option<Vec<str>> }
+    Sweep { repo: str, trees: Vec<str> }
+    Finder(str), Terminal(str), Copy(str), Look
+    /// Ask Claude, which reads and changes nothing.
+    Ask { id: u64, repo: str, tree: str, prompt: str }
+    /// Find out what keeps a worktree from being merged, and settle it if it's a conflict. `hint` is what the
+    /// person answered when Claude couldn't decide.
+    Mend { id: u64, repo: str, tree: str, hint: str }
+    /// Stop a request.
+    Halt(u64)
+    SaveMain { id: u64, repo: str, files: Vec<str>, words: str }
+    SaveTree { id: u64, repo: str, tree: str, count: u64, words: str }
+    Unland { id: u64, repo: str, tree: str, from: str, to: str }
+}
+
+/// What the app has to tell.
+pub enum News {
+    /// The folder it looks in now.
+    At(str)
+    Found { path: str, name: str }
+    Read { path: str, into: str, trees: Vec<Tree>, here: Vec<str>, far: Vec<str> }
+    Broken { path: str, why: str }
+    /// It was on the disk the last time and isn't now.
+    Gone(str)
+    /// What each worktree gives back, by its path.
+    Sized { path: str, own: Vec<(str, u64)> }
+    /// The search ended. `skipped` folders couldn't be read.
+    Looked { skipped: u64, at: u64 }
+    Made { repo: str, tree: str, line: str }
+    /// It's in the main checkout. `stays` says why the worktree is still there, or nothing.
+    Merged { repo: str, tree: str, line: str, stays: str, copy: str }
+    Weighed { repo: str, tree: Tree, print: Vec<str>, changed: str }
+    Removed { repo: str, tree: str, line: str, copy: str }
+    Swept { repo: str, gone: Vec<str>, lines: Vec<str>, copy: str }
+    /// It didn't happen. The first line says so, the rest why. `fix` is whether resolving can help.
+    Refused { repo: str, tree: str, lines: Vec<str>, fix: bool }
+    NotMade { repo: str, why: str }
+    /// About a request to Claude.
+    Told { id: u64, said: Said }
+}
+
+/// A line about the last deed, and what `copy` puts on the clipboard.
+pub struct Line { lines: Vec<str>, copy: str = "" }
+
+/// The question that is open. It keeps what it showed: what is on the page may change, the question may not.
+enum Ask {
+    Nothing
+    /// Removes something that loses nothing and yet isn't finished.
+    Plain
+    Lose { tree: Tree, print: Vec<str>, changed: str }
+    Sweep { trees: Vec<Tree> }
+}
+
+struct Busy { repo: str, tree: str, word: str }
+
+/// The way from the vault into a repo, or back. `at` counts frames.
+@derive(Copy) struct Trip { at: u64 = 0, back: bool = false }
+
+const THERE: u64 = 56
+const HOME: u64 = 30
+
+/// `At` goes to a heart or a worktree with the arrow keys, and scrolls to it.
+@derive(Eq) pub enum Msg {
+    Frame, Listen, Into(str), Pick(str), Close, Find(str), Typing(bool), Seek, Wheel(f32, f32), At(str, f32), Near(str)
+    Name, Naming(str), Make, Merge, Remove, Sure, Keep, Sweep, Finder, Terminal, CopyPath, CopyHand, CopySaid, Hush, Look
+    Draft(str), Send, Chat, Talk, Skip, Stop(u64), Take(u64, u64), Unland(u64), Resolve, Commit
+}
+
+pub struct State {
+    pub hearts: Vec<Heart> = []
+    /// The home folder, shown as `~`.
+    pub home: str = ""
+    pub looking: bool = true
+    pub place: str = ""
+    pub skipped: u64 = 0
+    /// When it last looked, and the time now, in Unix seconds.
+    pub looked: u64 = 0
+    pub wall: u64 = 0
+    pub sight: Sight = .Front
+    /// macOS asks for less motion.
+    pub still: bool = false
+    /// The repo whose page is open, and the worktree whose panel is.
+    pub repo: Option<str> = .None
+    chosen: Option<str> = .None
+    ask: Ask = .Nothing
+    /// A question just opened, so the keyboard goes to its way out.
+    asked: bool = false
+    /// The name typed for a new fork, what is wrong with it, and the one being made.
+    naming: Option<str> = .None
+    wrong: str = ""
+    making: str = ""
+    /// Why the last deed on the chosen worktree didn't happen.
+    no: Vec<str> = []
+    fix: bool = false
+    /// The worktree that was merged and stays, with the reason.
+    merged: Option<(str, str)> = .None
+    busy: Vec<Busy> = []
+    said: Option<Line> = .None
+    find: str = ""
+    typing: bool = false
+    /// How far the vault is scrolled, and the first row of the list.
+    scroll: f32 = 0.0
+    first: u64 = 0
+    wheel: f32 = 0.0
+    /// What the arrow keys are on.
+    at: Option<str> = .None
+    trip: Option<Trip> = .None
+    /// The new worktree whose vessel grows, and for how many frames.
+    sprout: Option<(str, u64)> = .None
+    beat: u64 = 0
+    /// The frame the welcome is on, how full its vein is, the frames since it began to go, and those of the vault since.
+    pub welcome: Option<u64> = .None
+    filled: f32 = 0.0
+    leaving: u64 = 0
+    came: u64 = LEAVES
+    glows: Vec<Glow> = []
+    moving: bool = false
+    stride: u64 = 1
+    /// The time the frames have been counted up to, in ns, and how many are due by it. Without a clock, `stride` are.
+    clock: u64 = 0
+    due: Option<u64> = .None
+    /// What is typed for Claude, what was asked, and whether the answers show.
+    draft: str = ""
+    jobs: Vec<Job> = []
+    last_id: u64 = 0
+    talking: bool = false
+    pub out: Vec<Order> = []
+}
+
+/// The faces, by slot, and the file of each.
+pub const TEXT: u8 = 16
+pub const BOLD: u8 = 17
+pub const COND: u8 = 18
+pub const MARK: u8 = 19
+pub const FACES: [(u8, str); 4] = [(16, "OpenMono-Kinky.ttf"), (17, "OpenMono-Bold.ttf"), (18, "OpenMono-Cond.ttf"), (19, "Shunt-Torn.ttf")]
+
+/// The most frames made up for at once: after a long wait things go on from where they were.
+const CATCH: u64 = 8
+const FRAME: std.time.Duration = std.time.Duration { ns: 16_000_000 }
+/// Between two frames nobody sees.
+const UNSEEN: std.time.Duration = std.time.Duration { ns: 600_000_000 }
+/// Between two looks at the mail when nothing moves.
+const LISTEN: std.time.Duration = std.time.Duration { ns: 100_000_000 }
+/// Frames a new vessel takes to grow.
+const SPROUT: u64 = 40
+/// Looks again by itself when it's this old and the window comes to the front.
+const STALE: u64 = 300
+
+priv fn leaf(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+
+fn State.tilde(s: State, path: str) -> str {
+    if !s.home.is_empty() && path.starts_with("${s.home}/") { "~${path[s.home.len()..path.len()]}" } else { path.clone() }
+}
+
+fn State.index(s: State, path: str) -> Option<u64> { s.hearts.find_index { h => h.path == path } }
+
+/// The repo whose page is open.
+fn State.page(s: State) -> Option<u64> { if s.repo is .Some(r) { s.index(r) } else { .None } }
+
+/// The worktree whose panel is open, by its place in the list.
+fn State.open(s: State) -> Option<u64> {
+    let h = s.page() ?? return .None
+    let c = s.chosen.clone() ?? return .None
+    s.hearts[h].trees.find_index { t => t.path == c }
+}
+
+fn State.work(s: State, tree: str) -> str {
+    for b in s.busy { if b.tree == tree { return b.word.clone() } }
+    ""
+}
+
+/// Whether a search leaves this repo.
+fn State.fits(s: State, h: Heart) -> bool {
+    if s.find.is_empty() { return true }
+    let q = fold(std.text.trim(s.find))
+    fold(h.name).contains(q) || fold(s.tilde(h.path)).contains(q)
+}
+
+/// Those that hold the most work first, broken ones last of the large ones, then those at rest by name.
+priv fn before(a: Heart, b: Heart) -> Ordering {
+    if a.large() != b.large() { return if a.large() { .Less } else { .Greater } }
+    if a.held() != b.held() { return b.held().cmp(a.held()) }
+    if a.weight() != b.weight() { return b.weight().cmp(a.weight()) }
+    if a.trees.len() != b.trees.len() { return b.trees.len().cmp(a.trees.len()) }
+    a.name.cmp(b.name)
+}
+
+/// Worktrees as they come, in the order they had, so that no row moves under the pointer. New ones go first. The
+/// first time those that hold work lead, then the latest.
+priv fn arrange(old: Vec<Tree>, move new: Vec<Tree>) -> Vec<Tree> {
+    for i in 0..new.len() { if new[i].own is .None { if old.find_index({ t => t.path == new[i].path }) is .Some(k) { new[i].own = old[k].own } } }
+    if old.is_empty() {
+        new.sort_by({ (a: Tree, b: Tree) -> Ordering => if a.holds() != b.holds() { if a.holds() { .Less } else { .Greater } } else if a.weight() != b.weight() { b.weight().cmp(a.weight()) } else { b.last.cmp(a.last) } })
+        return move new
+    }
+    let out: Vec<Tree> = [t.clone() for t in new if old.find_index({ o => o.path == t.path }) is .None]
+    for o in old { if new.find_index({ t => t.path == o.path }) is .Some(k) { out.push(new[k].clone()) } }
+    out
+}
+
+/// Takes in what the app has to tell.
+pub fn State.hear(mut s: State, move n: News) {
+    match move n {
+        .At(place) => { s.place = move place }
+        .Found { path, name } => { if s.index(path) is .Some(i) { s.hearts[i].gone = false } else { s.hearts.push(Heart { path, name }) } }
+        .Read { path, into, trees, here, far } => {
+            let i = s.index(path) ?? return
+            let was = std.mem.replace<Vec<Tree>>(mut s.hearts[i].trees, [])
+            s.hearts[i].trees = arrange(was, move trees)
+            s.hearts[i].into = move into
+            s.hearts[i].stand = .Read
+            if !here.is_empty() { s.hearts[i].here = move here; s.hearts[i].far = move far }
+            // Nobody sees the vault while a page is open, so there a heart can take its new place.
+            if s.looking || s.repo is .Some(_) && s.trip is .None { s.hearts.sort_by(before) }
+            if s.repo == .Some(path.clone()) { s.missed(path) }
+        }
+        .Broken { path, why } => { let i = s.index(path) ?? return; s.hearts[i].stand = .Broken(move why) }
+        .Sized { path, own } => {
+            let i = s.index(path) ?? return
+            for o in own { if s.hearts[i].trees.find_index({ t => t.path == o.0 }) is .Some(k) { s.hearts[i].trees[k].own = .Some(o.1) } }
+        }
+        // An open page stays, and says what git says.
+        .Gone(path) => { if s.index(path) is .Some(i) { s.hearts[i].gone = true }; s.drop_gone() }
+        .Looked { skipped, at } => {
+            s.looking = false
+            s.skipped = skipped
+            s.looked = at
+            // Repos nothing was read of.
+            s.hearts.retain { h => !(h.stand is .Waiting) }
+            s.hearts.sort_by(before)
+        }
+        .Made { repo, tree, line } => {
+            if s.repo != .Some(repo) { return }
+            s.making = ""
+            s.naming = .None
+            s.typing = false
+            s.sprout = .Some((move tree, 0))
+            s.say([move line], "")
+        }
+        .NotMade { repo, why } => {
+            if s.repo != .Some(repo.clone()) { s.say(["no new fork in ${leaf(repo)}. $why"], ""); return }
+            s.making = ""; s.wrong = move why
+        }
+        .Merged { repo, tree, line, stays, copy } => {
+            s.free(tree)
+            if stays.is_empty() { s.drop_tree(repo, tree); s.say([move line], copy) } else { 
+                // main has its commits now.
+                if s.index(repo) is .Some(i) { if s.hearts[i].trees.find_index({ t => t.path == tree }) is .Some(k) { s.hearts[i].trees[k].alone = 0; s.hearts[i].trees[k].ahead = 0 } }
+                if s.chosen != .Some(tree.clone()) { s.say(["$line. the worktree stays: $stays"], ""); return }
+                s.no = []
+                s.merged = .Some((move tree, move stays))
+                s.said = .None
+            }
+        }
+        .Weighed { repo, tree, print, changed } => {
+            s.free(tree.path)
+            let i = s.index(repo) ?? return
+            if s.hearts[i].trees.find_index({ t => t.path == tree.path }) is .Some(k) { let own = s.hearts[i].trees[k].own; s.hearts[i].trees[k] = tree.clone(); s.hearts[i].trees[k].own = own }
+            // The person may have gone on to another one meanwhile.
+            if s.chosen != .Some(tree.path.clone()) { return }
+            if !tree.bars.is_empty() { s.bar(tree.bars); return }
+            s.ask = if !tree.busy.is_empty() || tree.dirty + tree.only + tree.lost() > 0 { .Lose { tree, print, changed } } else { .Plain }
+            s.asked = true
+        }
+        .Removed { repo, tree, line, copy } => { s.free(tree); s.drop_tree(repo, tree); s.say([move line], copy) }
+        .Swept { repo, gone, lines, copy } => {
+            s.free("")
+            for g in gone { s.free(g); s.drop_tree(repo, g) }
+            s.busy.retain { b => b.repo != repo }
+            s.say(move lines, copy)
+        }
+        .Told { id, said } => s.told(id, said)
+        .Refused { tree, lines, fix, .. } => {
+            s.free(tree)
+            if s.chosen == .Some(tree.clone()) { s.ask = .Nothing; s.no = if fix { [std.text.replace(l, ". commit them there first", ".") for l in lines] } else { move lines }; s.fix = fix } else { s.say(move lines, "") }
+        }
+    }
+}
+
+/// Repos that went leave the vault, but for the one whose page is open.
+priv fn State.drop_gone(mut s: State) { let open = s.repo.clone() ?? ""; s.hearts.retain { h => !h.gone || h.path == open } }
+
+priv fn State.say(mut s: State, move lines: Vec<str>, copy: str) { s.said = .Some(Line { lines, copy: copy.clone() }) }
+fn State.free(mut s: State, tree: str) { s.busy.retain { b => b.tree != tree } }
+
+priv fn State.drop_tree(mut s: State, repo: str, tree: str) {
+    if s.index(repo) is .Some(i) { s.hearts[i].trees.retain { t => t.path != tree } }
+    if s.chosen == .Some(tree.clone()) { s.leave() }
+}
+
+/// Closes the panel and what was open in it.
+fn State.leave(mut s: State) { s.chosen = .None; s.ask = .Nothing; s.no = []; s.fix = false; s.merged = .None }
+
+/// Says why the worktree in the panel can't be removed.
+priv fn State.bar(mut s: State, why: str) { s.ask = .Nothing; s.fix = false; s.no = ["not removed."]; for l in why.lines() { s.no.push(l.clone()) } }
+
+/// The command that does what shunt won't, when the panel shows one.
+fn State.by_hand(s: State) -> Option<str> { if s.no.len() > 1 && s.no[s.no.len() - 1].starts_with("git ") { .Some(s.no[s.no.len() - 1].clone()) } else { .None } }
+
+/// The worktree in the panel went without this window having a hand in it.
+priv fn State.missed(mut s: State, repo: str) {
+    let c = s.chosen.clone() ?? return
+    let i = s.index(repo) ?? return
+    if s.hearts[i].trees.find_index({ t => t.path == c }) is .Some(_) { return }
+    s.free(c)
+    s.leave()
+    s.say(["${leaf(c)} was removed outside this window."], "")
+}
+
+/// The names of the hearts whose light still has to be worked out, one step a frame.
+priv fn State.warm(mut s: State) -> bool {
+    let sizes: Vec<u64> = if s.repo is .Some(_) { [100, 58] } else { [] }
+    for h in s.hearts { if h.held() > 0 && !h.broken() { let z = size_of(h).to_u64(); if !sizes.contains(z) { sizes.push(z) } } }
+    for z in sizes { if s.glows.find_index({ g => g.size == z }) is .None { s.glows.push(Glow { size: z, steps: [] }) } }
+    for i in 0..s.glows.len() { if s.glows[i].warm() { return true } }
+    false
+}
+
+/// Keeps drawing.
+priv fn stir(mut s: State, mut cmds: ui.Cmds<Msg>) { if !s.moving { s.moving = true; cmds.after(if s.still { LISTEN } else { FRAME }, .Frame) } }
+
+priv fn root(page: str) -> ui.Id { ui.key("root").child(page) }
+/// What `put` makes of a button.
+priv fn spot(page: str, key: str) -> ui.Id { root(page).child(key).child("in").child("b") }
+
+priv fn keep_spot() -> ui.Id { root("page").child("panel").child("in").child("keep").child("in").child("b") }
+
+/// Starts the way in or out.
+priv fn State.travel(mut s: State, back: bool) {
+    // Turning round on the way goes on from where it is.
+    let done = if s.trip is .Some(t) { if t.back == back { 0.0 } else { 1.0 - t.part() } } else { 0.0 }
+    s.trip = if s.still { .None } else { .Some(Trip { at: (done * (if back { HOME } else { THERE }).to_f32()).to_u64(), back }) }
+    if s.still && back { s.repo = .None; s.drop_gone() }
+}
+
+fn Trip.part(t: Trip) -> f32 { ui.clamp01(t.at.to_f32() / (if t.back { HOME } else { THERE }).to_f32()) }
+
+/// How far into the repo page it is: 0 in the vault, 1 when there.
+fn State.inside(s: State) -> f32 {
+    if s.trip is .Some(t) { return if t.back { 1.0 - t.part() } else { t.part() } }
+    if s.repo is .Some(_) { 1.0 } else { 0.0 }
+}
+
+/// Says that a frame comes at `now`, in ns. On a busy Mac frames come late, and what moves then goes as much further, so
+/// that it keeps its speed.
+pub fn State.keep_time(mut s: State, now: u64) {
+    let one = FRAME.ns.to_u64()
+    if s.clock == 0 || now < s.clock || now - s.clock > one * CATCH { s.due = .Some(std.num.max(s.stride, 1)); s.clock = now; return }
+    let n = (now - s.clock) / one
+    s.clock += n * one
+    s.due = .Some(n)
+}
+
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Frame | .Listen => {
+            s.moving = false
+            if s.asked { s.asked = false; cmds.focus(keep_spot()) }
+            let steps = s.due ?? std.num.max(s.stride, 1)
+            s.due = .None
+            s.beat += steps
+            if s.trip is .Some(t) {
+                let at = t.at + steps
+                if at >= (if t.back { HOME } else { THERE }) { s.trip = .None; if t.back { s.repo = .None; s.drop_gone() } } else { s.trip = .Some(Trip { at, back: t.back }) }
+            }
+            if s.sprout is .Some(q) { s.sprout = if q.1 + steps >= SPROUT { .None } else { .Some((q.0.clone(), q.1 + steps)) } }
+            let warming = if s.still { false } else { s.warm() }
+            let greets = s.greet(steps)
+            let works = s.pump(steps) && s.talking || s.looking && s.repo is .None
+            let lively = ((works || greets) && s.sight is .Front) || s.trip is .Some(_) || s.sprout is .Some(_) || (warming && s.sight is .Front)
+            s.stride = if lively { 1 } else if s.sight is .Beside { 6 } else if s.repo is .Some(_) { 2 } else { 3 }
+            if s.sight is .Front && !s.looking && s.looked > 0 && s.wall > s.looked + STALE && s.repo is .None { look_again(mut s) }
+            s.moving = true
+            cmds.after(if s.still { LISTEN } else if s.sight is .Hidden { UNSEEN } else { std.time.Duration { ns: FRAME.ns * s.stride.to_i64() } }, .Frame)
+        }
+        .Into(path) => {
+            if s.index(path) is .None { return move cmds }
+            s.leave()
+            s.naming = .None
+            s.making = ""
+            s.said = .None
+            s.first = 0
+            s.typing = false
+            s.repo = .Some(path.clone())
+            s.at = .None
+            s.out.push(.Open(path))
+            s.travel(false)
+            stir(mut s, mut cmds)
+        }
+        .Pick(path) => {
+            if s.chosen == .Some(path.clone()) { s.leave() } else { s.leave(); s.naming = .None; s.typing = false; s.chosen = .Some(path.clone()) }
+            s.at = .Some(move path)
+        }
+        // One layer at a time: the question, the name, the panel, the page, then the search.
+        .Close => {
+            if s.ask is .Lose { .. } | .Plain | .Sweep { .. } { s.ask = .Nothing }
+            else if s.naming is .Some(_) { if s.making.is_empty() { s.naming = .None; s.wrong = ""; s.typing = false } }
+            else if s.talking && !s.jobs.is_empty() { s.talking = false; s.typing = false; cmds.focus(ui.Id.none()) }
+            else if s.chosen is .Some(_) { s.leave() }
+            else if s.repo.clone() is .Some(r) {
+                if s.trip is .Some(t) { if t.back { return move cmds } }
+                s.at = .Some(r.clone())
+                s.out.push(.Shut)
+                s.said = .None
+                s.travel(true)
+                cmds.focus(spot("vault", "h$r"))
+                stir(mut s, mut cmds)
+            } else { s.find = ""; s.typing = false; s.scroll = 0.0; cmds.focus(ui.Id.none()) }
+        }
+        .Find(q) => { s.find = move q; s.scroll = 0.0; s.typing = true }
+        .Typing(yes) => { s.typing = yes }
+        .Seek => { if s.repo is .None { s.typing = true; cmds.focus(root("vault").child("find").child("in").child("q")) } }
+        .Wheel(dy, most) => {
+            if s.repo is .None { s.scroll = std.num.clamp(s.scroll + dy, 0.0, most) } else {
+                // The list moves by whole rows.
+                s.wheel += dy
+                while s.wheel >= 44.0 { s.wheel -= 44.0; if s.first.to_f32() < most { s.first += 1 } }
+                while s.wheel <= -44.0 { s.wheel += 44.0; if s.first > 0 { s.first -= 1 } }
+            }
+        }
+        .At(path, to) => {
+            if s.repo is .None { s.scroll = to } else { s.first = to.to_u64() }
+            cmds.focus(spot(if s.repo is .None { "vault" } else { "page" }, "${if s.repo is .None { "h" } else { "t" }}$path"))
+            s.at = .Some(move path)
+        }
+        .Near(path) => { s.at = .Some(move path) }
+        .Name => {
+            if s.repo is .None || !s.making.is_empty() { return move cmds }
+            s.leave()
+            s.naming = .Some("")
+            s.wrong = ""
+            s.said = .None
+            s.first = 0
+            s.typing = true
+            cmds.focus(root("page").child("name").child("in").child("q"))
+        }
+        .Naming(t) => { s.naming = .Some(move t); s.wrong = "" }
+        .Make => {
+            let name = std.text.trim(s.naming.clone() ?? "")
+            let repo = s.repo.clone() ?? return move cmds
+            if name.is_empty() || !s.making.is_empty() { return move cmds }
+            s.making = name.clone()
+            s.wrong = ""
+            s.out.push(.Make { repo, name })
+        }
+        .Merge => if s.start("merging") is .Some(q) { s.out.push(.Merge { repo: q.0.clone(), tree: q.1.clone() }) }
+        .Remove => {
+            let (h, i) = (s.page() ?? return move cmds, s.open() ?? return move cmds)
+            let t: Tree = s.hearts[h].trees[i].clone()
+            if !s.work(t.path).is_empty() { return move cmds }
+            if !t.bars.is_empty() { s.bar(t.bars); return move cmds }
+            if t.can_go() { if s.start("removing") is .Some(q) { s.out.push(.Remove { repo: q.0.clone(), tree: q.1.clone(), seen: .None }) } }
+            // What a question names is read when it's asked.
+            else if s.start("looking") is .Some(q) { s.out.push(.Weigh { repo: q.0.clone(), tree: q.1.clone() }) }
+        }
+        .Sweep => {
+            let h = s.page() ?? return move cmds
+            s.leave()
+            s.naming = .None
+            s.said = .None
+            s.ask = .Sweep { trees: [t.clone() for t in s.hearts[h].trees if t.can_go() && s.work(t.path).is_empty()] }
+            cmds.focus(keep_spot())
+        }
+        .Sure => {
+            let repo = s.repo.clone() ?? return move cmds
+            let ask = std.mem.replace<Ask>(mut s.ask, .Nothing)
+            match move ask {
+                .Nothing => ()
+                .Plain => if s.start("removing") is .Some(q) { s.out.push(.Remove { repo: q.0.clone(), tree: q.1.clone(), seen: .None }) }
+                .Lose { tree, print, .. } => if s.start("removing") is .Some(q) { s.out.push(.Remove { repo: q.0.clone(), tree: tree.path.clone(), seen: .Some(move print) }) }
+                .Sweep { trees } => {
+                    for t in trees { s.busy.push(Busy { repo: repo.clone(), tree: t.path.clone(), word: "removing" }) }
+                    if !trees.is_empty() { s.out.push(.Sweep { repo, trees: [t.path.clone() for t in trees] }) }
+                }
+            }
+        }
+        .Keep => { s.ask = .Nothing }
+        .Finder => if s.chosen is .Some(c) { s.out.push(.Finder(c.clone())) }
+        .Terminal => { if s.chosen is .Some(c) { s.out.push(.Terminal(c.clone())) } else if s.repo is .Some(r) { s.out.push(.Terminal(r.clone())) } }
+        .CopyPath => if s.chosen is .Some(c) { s.out.push(.Copy(c.clone())) }
+        .CopyHand => if s.by_hand() is .Some(c) { s.out.push(.Copy(c.clone())) }
+        .CopySaid => if s.said is .Some(q) { s.out.push(.Copy(q.copy.clone())) }
+        .Hush => { s.said = .None }
+        .Draft(t) => { s.draft = move t }
+        .Send => { let words = std.text.trim(s.draft); if !words.is_empty() { s.draft = ""; s.send(words, words) } }
+        .Chat => { s.typing = true; cmds.focus(root("talk").child("in").child("ask").child("in").child("q")) }
+        .Talk => { s.talking = !s.talking }
+        .Stop(id) => s.halt(id)
+        .Take(id, k) => if s.take(id, k) is .Some(m) { return on(mut s, m.clone(), move cmds) }
+        .Unland(id) => {
+            let j = s.jobs.find_index({ j => j.id == id }) ?? return move cmds
+            if !s.work(s.jobs[j].tree).is_empty() { return move cmds }
+            if s.jobs[j].landed.clone() is .Some(l) { s.out.push(.Unland { id, repo: s.jobs[j].repo.clone(), tree: s.jobs[j].tree.clone(), from: l.0.clone(), to: l.1.clone() }) }
+        }
+        .Resolve => if s.repo.clone() is .Some(r) { if s.chosen.clone() is .Some(c) { s.mend(r, c, "") } }
+        .Commit => {
+            let (h, i) = (s.page() ?? return move cmds, s.open() ?? return move cmds)
+            let name = s.hearts[h].trees[i].name()
+            s.send("commit what is in $name", "Look at the changes in $name that aren't committed. Say in one or two sentences what they are, and warn if a file looks like a secret or something a build makes. Then write [[commit $name | MESSAGE]] with a one-line message in the style of the repo's own commits.")
+        }
+        .Skip => s.skip()
+        .Look => { if s.repo is .Some(r) { s.out.push(.Open(r.clone())) } else if !s.looking { look_again(mut s) } }
+    }
+    move cmds
+}
+
+priv fn look_again(mut s: State) { s.looking = true; s.out.push(.Look) }
+
+/// Marks the chosen worktree as busy with `word`. Nothing when it is already.
+priv fn State.start(mut s: State, word: str) -> Option<(str, str)> {
+    let (repo, tree) = (s.repo.clone() ?? return .None, s.chosen.clone() ?? return .None)
+    if !s.work(tree).is_empty() { return .None }
+    s.no = []
+    s.fix = false
+    s.merged = .None
+    s.said = .None
+    s.busy.push(Busy { repo: repo.clone(), tree: tree.clone(), word: word.clone() })
+    .Some((repo, tree))
+}

@@ -1,0 +1,227 @@
+/// The exports that `ui.web`'s browser host calls, from tools/ui-preview/frame.blood in the Blood repository (MIT).
+/// Every repo is made up, and nothing here can reach a disk, git or Claude.
+namespace shunt.web
+
+/// 26 December 2026. The page has no clock.
+const SAMPLE_NOW: u64 = 1_798_270_000
+const SHOP: str = "/Users/you/code/storefront"
+
+/// The app, and what the page asks of it at its next knock, the key `~`.
+struct Model { app: shunt.view.State, scene: Option<u32> = .None, asleep: bool = false }
+
+struct State {
+    model: Model
+    surface: ui.web.Surface<shunt.view.Msg>
+}
+
+fn draw(m: Model, mut v: ui.View<shunt.view.Msg>) {
+    v.key(ui.KeyIn.Char { ch: '~' }, ui.Mods {}, .Hush)
+    shunt.view.draw(m.app, mut v)
+}
+
+fn on(mut m: Model, move msg: shunt.view.Msg, move cmds: ui.Cmds<shunt.view.Msg>) -> ui.Cmds<shunt.view.Msg> {
+    if msg is .Hush && m.scene is .Some(n) {
+        m.scene = .None
+        return play(mut m, n, move cmds)
+    }
+    if msg is .Frame && m.asleep { return move cmds }
+    go(mut m, move msg, move cmds)
+}
+
+/// One press, and made-up news for whatever it asks for.
+priv fn go(mut m: Model, move msg: shunt.view.Msg, move cmds: ui.Cmds<shunt.view.Msg>) -> ui.Cmds<shunt.view.Msg> {
+    cmds = shunt.view.on(mut m.app, move msg, move cmds)
+    let orders = std.mem.replace<Vec<shunt.view.Order>>(mut m.app.out, [])
+    for o in orders { answer(mut m, o) }
+    move cmds
+}
+
+/// What happens in the made-up shop: one branch conflicts with main, and Claude settles it.
+priv fn answer(mut m: Model, o: shunt.view.Order) {
+    let hard = "$SHOP.shunt/search-ranking"
+    if o is .Merge { repo, tree } {
+        if tree == hard && m.app.hearts.any({ h => h.trees.any({ t => t.path == hard && t.behind > 0 }) }) {
+            m.app.hear(.Refused { repo: repo.clone(), tree: tree.clone(), lines: ["not merged. nothing was changed.", "it conflicts with main in", "src/rank.ts"], fix: true })
+            return
+        }
+    }
+    if o is .Mend { id, tree, .. } {
+        if tree == hard {
+            for i in 0..m.app.hearts.len() { for k in 0..m.app.hearts[i].trees.len() { if m.app.hearts[i].trees[k].path == hard { m.app.hearts[i].trees[k].behind = 0 } } }
+            m.app.hear(.Told { id, said: .Start })
+            m.app.hear(.Told { id, said: .Text("rank.ts: main split the sort into two passes, this branch added the margin as a tie break. the second pass now breaks ties by margin.\nlook at the order of the search page with equal scores.") })
+            m.app.hear(.Told { id, said: .Offer { label: "merge search-ranking into main", deed: .Merge(tree.clone()) } })
+            m.app.hear(.Told { id, said: .End { ok: true, words: "search-ranking has main in it now. nothing in main was changed." } })
+            return
+        }
+    }
+    m.app.invent(o)
+}
+
+/// The scenes of the page, in the order of its tabs. Each starts from the same shop.
+priv fn play(mut m: Model, n: u32, move cmds: ui.Cmds<shunt.view.Msg>) -> ui.Cmds<shunt.view.Msg> {
+    if n == 8 { m.asleep = true; return move cmds }
+    m.asleep = false
+    if n == 9 { return go(mut m, .Frame, move cmds) }
+    m.app = fresh(m.app.still)
+    let fork = "$SHOP.shunt"
+    let steps: Vec<shunt.view.Msg> = match n {
+        1 => [.Into(SHOP)]
+        2 => [.Into(SHOP), .Pick("$fork/checkout-redesign"), .Remove]
+        3 => [.Into(SHOP), .Pick("$fork/search-ranking"), .Merge]
+        4 => [.Into(SHOP), .Sweep]
+        _ => []
+    }
+    for s in steps { cmds = go(mut m, s.clone(), move cmds) }
+    go(mut m, .Frame, move cmds)
+}
+
+priv fn fresh(still: bool) -> shunt.view.State {
+    let s = shunt.view.sample(SAMPLE_NOW)
+    s.still = still
+    s
+}
+
+priv fn open(width: f32, height: f32, reduced: bool, greet: bool) -> u64 {
+    let app = fresh(reduced)
+    if greet { app.welcome = .Some(0) }
+    std.hot.box_new<State>(State { model: Model { app }, surface: ui.web.Surface.open<shunt.view.Msg>(width, height, reduced) })
+}
+
+@export("open_surface")
+pub fn open_surface(width: f32, height: f32, reduced: bool) -> u64 { open(width, height, reduced, true) }
+
+/// The one on the first page, which goes straight to the hearts.
+@export("open_stage")
+pub fn open_stage(width: f32, height: f32, reduced: bool) -> u64 { open(width, height, reduced, false) }
+
+/// Leaves a scene for the next knock: 0 to 4 are the tabs, 8 sleeps and 9 wakes.
+@export("ask_stage")
+pub fn ask_stage(handle: u64, what: u32) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.model.scene = .Some(what)
+    true
+}
+
+@export("close_surface")
+pub fn close_surface(handle: u64) -> bool {
+    std.hot.try_box_drop<State>(handle)
+}
+
+@export("step_surface")
+pub fn step_surface(
+    handle: u64, now_ns: u64, kind: u32, mods: u32, a: i32, b: i32, mut header: [u32],
+) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let h = s.surface.step_with(mut s.model, now_ns, kind, mods, a, b, draw, on)
+    ui.web.write_header(h, mut header)
+}
+
+@export("edit_surface")
+pub fn edit_surface(
+    handle: u64, id: u64, time_ns: u64, basis: u64, command: u32, anchor: u32, caret: u32, data: [u8],
+) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.surface.edit_with(mut s.model, id, time_ns, basis, command, anchor, caret, data, draw, on)
+}
+
+// Reborrow `out` as `out[0u64..len]` so its scope ends before `defer` restores `s`
+// (all `Surface.copy_*` planes hold plain `Copy` values, never views into `s`).
+@export("read_surface_text")
+pub fn read_surface_text(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_text(mut out[0u64..len])
+}
+
+@export("read_surface_quads")
+pub fn read_surface_quads(handle: u64, mut out: [ui.engine.QuadInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_quads(mut out[0u64..len])
+}
+
+@export("read_surface_tris")
+pub fn read_surface_tris(handle: u64, mut out: [ui.engine.TriInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_tris(mut out[0u64..len])
+}
+
+@export("read_surface_icons")
+pub fn read_surface_icons(handle: u64, mut out: [ui.engine.IconRun]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_icons(mut out[0u64..len])
+}
+
+@export("read_surface_runs")
+pub fn read_surface_runs(handle: u64, mut out: [ui.engine.TextRun]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_runs(mut out[0u64..len])
+}
+
+@export("read_surface_glyphs")
+pub fn read_surface_glyphs(handle: u64, mut out: [ui.engine.GlyphInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_glyphs(mut out[0u64..len])
+}
+
+@export("read_surface_strokes")
+pub fn read_surface_strokes(handle: u64, mut out: [ui.engine.StrokeInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_strokes(mut out[0u64..len])
+}
+
+@export("read_surface_images")
+pub fn read_surface_images(handle: u64, mut out: [ui.engine.ImageInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_images(mut out[0u64..len])
+}
+
+@export("read_surface_clips")
+pub fn read_surface_clips(handle: u64, mut out: [ui.engine.ClipRect]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_clips(mut out[0u64..len])
+}
+
+@export("read_surface_controls")
+pub fn read_surface_controls(handle: u64, mut out: [ui.engine.A11yNode]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_controls(mut out[0u64..len])
+}
+
+@export("read_surface_names")
+pub fn read_surface_names(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_names(mut out[0u64..len])
+}
+
+@export("read_surface_surfaces")
+pub fn read_surface_surfaces(handle: u64, mut out: [ui.web.SurfaceWire]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_surfaces(mut out[0u64..len])
+}

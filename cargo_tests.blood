@@ -1,0 +1,38 @@
+namespace shunt
+
+test "finds the unit a file belongs to" {
+    assert unit_of("hero-503bef44479d1dc7") == "503bef44479d1dc7"
+    assert unit_of("libbevy_pbr-26ac56e98ed89a35.rlib") == "26ac56e98ed89a35"
+    assert unit_of("p-c421993fa2c635ec.0e8diu4q.rcgu.o") == "c421993fa2c635ec"
+    assert unit_of("night-market").is_empty()
+    assert unit_of("x-503bef44479d1dcZ").is_empty()
+}
+
+test "a crate of the repository with its path in a variable is bound" {
+    let d = read_dep_info("/r/app/target/release/deps/a.d: crates/a/src/lib.rs\n\ncrates/a/src/lib.rs:\n\n# env-dep:CARGO_MANIFEST_DIR=/r/app/crates/a\n", "/r/app", "/r/app/target/release")
+    assert d.bound
+    assert d.sources == ["crates/a/src/lib.rs"]
+}
+
+test "a registry crate that includes its generated code is not" {
+    let d = read_dep_info("/h/.cargo/registry/src/x/serde/src/lib.rs:\n/r/app/target/release/build/serde-1/out/private.rs:\n\n# env-dep:OUT_DIR=/r/app/target/release/build/serde-1/out\n", "/r/app", "/r/app/target/release")
+    assert !d.bound
+    assert d.sources.is_empty()
+}
+
+test "a path next door is not this checkout" {
+    assert !read_dep_info("src/a.rs:\n# env-dep:X=/r/app2/a\n", "/r/app", "/r/app/target/debug").bound
+}
+
+fn found(sources: Set<str>, t: str) -> bool { names_checkout(std.bytes.of_str(t), "/r/app", "/r/app/target/debug", sources) }
+
+test "tells a path a program would use from those rustc notes" {
+    let sources: Set<str> = Set.new<str>()
+    let _ = sources.insert("src/lib.rs")
+    assert !found(sources, "..\0/r/app/src/lib.rs\0/r/app/target/debug/deps/x.o\0/r/app\0")
+    assert found(sources, "/r/app/src/lib.rs\0/r/app/assets\0")
+    assert found(sources, "/r/app/assetsfoo.rs")
+    assert found(sources, "/r/app/")
+    assert found(sources, "SAID=/r/app")
+    assert found(sources, "SAID=/r/app\n")
+}

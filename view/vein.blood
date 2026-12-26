@@ -1,0 +1,51 @@
+/// The line that shows something is going on: a winding vein that fills with blood. From marrow's `view/proof.blood` (MIT).
+namespace shunt.view
+
+const VEIN: f32 = 60.0
+/// How long the capillary at each turn of the vein is. Some turns have none.
+const TWIGS: [f32; 7] = [74.0, 0.0, 52.0, 96.0, 0.0, 66.0, 40.0]
+/// Pulses in it at a time, and how far they go in a frame.
+const PULSES: u64 = 3
+const RUSH: f32 = 3.4
+
+/// A vein `w` wide with its top left corner at `(x, y)`, `full` (0..1) of blood, at frame `tick`.
+fn vein(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, full: f32, tick: u64, still: bool, p: Look) {
+    put(mut v, key, x, y, w, VEIN) { mut v =>
+        v.decorative()
+        let r = Run { x0: 2.0, y0: VEIN * 0.5, x1: w - 14.0, y1: VEIN * 0.5, sway: 17.0, thin: 0.3 }
+        let long = r.x1 - r.x0
+        let head = r.x0 + long * ui.clamp01(full)
+        // Capillaries go straight on where the vein turns back, and fill as the blood passes them.
+        let at = r.x0 + 24.0
+        for i in 0..14u64 {
+            at = r.turn(at) - 6.0
+            let far = TWIGS[i % TWIGS.len()]
+            if at + 30.0 > r.x1 { break }
+            if far > 0.0 {
+                let up = r.y(at) < VEIN * 0.5
+                let twig = Run { x0: at, y0: r.y(at), x1: std.num.min(at + far, r.x1), y1: if up { 6.0 } else { VEIN - 6.0 }, sway: 3.4, thin: 0.3 }
+                vessel(mut v, "t$i", twig, 1.6, .Dry, 1.0, p)
+                vessel(mut v, "b$i", twig, 2.9, .Fresh, ui.clamp01((head - at) / (twig.x1 - at)), p)
+            }
+            at += 14.0
+        }
+        vessel(mut v, "dry", r, 2.0, .Dry, 1.0, p)
+        if head > r.x0 + SCREEN { vessel(mut v, "wet", r, 4.6, .Fresh, full, p) }
+        if !still { flood(mut v, r, 4.6, tick, head, p) }
+        let beat = if still { 0.0 } else { std.f32.exp(0.0 - (tick % BEAT).to_f32() / 8.0) }
+        // Finer than other drops: one of the usual grain is higher than the vein.
+        let bead = Drop { lit: true, dots: 8.0 + 2.0 * beat, pitch: 1.05 }
+        drop(mut v, "head", std.num.max(head, bead.side() * 0.5), std.num.clamp(r.y(head), bead.side() * 0.5 + 0.5, VEIN - bead.side() * 0.5 - 0.5), bead, p)
+    }
+}
+
+/// The pulses in a vessel, as far as `head`. They come in at one end and go out at the other, so nothing jumps.
+fn flood(mut v: ui.View<Msg>, r: Run, thick: f32, tick: u64, head: f32, p: Look) {
+    let long = r.x1 - r.x0
+    let lap = long + 90.0
+    for m in 0..PULSES {
+        let far = tick.to_f32() * RUSH + m.to_f32() * lap / PULSES.to_f32()
+        let x = far - std.f32.floor(far / lap) * lap
+        if r.x0 + x < head || head >= r.x1 { pulse(mut v, "p$m", r, thick, x / long, p) }
+    }
+}

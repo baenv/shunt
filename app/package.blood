@@ -1,0 +1,14 @@
+/// The shunt app: finds every repo, and does in a window what the command does in one repo.
+Package {
+    name: "shunt.app"
+    version: "0.1.0"
+    entry: "shunt.app.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+    ffi: Ffi { symbols: ["shunt_sight"], common: Link { c_sources: ["sight.c"] } }
+    deps: [
+        Dep { name: "shunt" }
+        Dep { name: "shunt.view" }
+        Dep { name: "ui", source: .Git { url: "https://github.com/baenv/blood.git", rev: "d147fec8b27f3a135d362d6a17ca80bc0830e10d", path: "pkg/ui" }, caps: [], allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}

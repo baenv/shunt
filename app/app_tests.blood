@@ -1,0 +1,243 @@
+namespace shunt.app
+
+/// Runs `script` in a new folder, with a git that reads nobody's settings, and returns the folder.
+priv fn set_up(script: str) -> str needs { std.sys.Process } {
+    let head = "set -e; export GIT_CONFIG_GLOBAL=/dev/null GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+base=$$(cd \"$$(mktemp -d)\" && pwd -P); cd \"$$base\"
+repo() { mkdir -p \"$$1\"; git -C \"$$1\" init -q -b main; git -C \"$$1\" config user.name t; git -C \"$$1\" config user.email t@t; echo '*.keep' >\"$$1/.gitignore\"; echo one >\"$$1/note\"; git -C \"$$1\" add -A; git -C \"$$1\" commit -qm one; }
+"
+    sh("$head$script\nprintf %s \"$$base\"")
+}
+
+priv fn sh(script: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", script.clone()]
+    let out = std.sys.Process.run_status(cmd) catch { _ => return "sh didn't run" }
+    if out.status == std.sys.Exit.Code(0) { out.stdout.clone() } else { "failed: ${out.stderr}" }
+}
+
+/// A fork of `shop` with one commit of its own.
+priv fn fork_with_work(shop: str, name: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
+    let _ = obey(.Make { repo: shop.clone(), name: name.clone() })
+    let path = "$shop.shunt/$name"
+    let _ = sh("cd '$path' && echo $name >$name && git add -A && git commit -qm 'add $name'")
+    path
+}
+
+priv fn tree_in(shop: str, path: str) -> Option<shunt.view.Tree> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if read_repo(shop, false) is .Read { trees, .. } { for t in trees { if t.path == path { return .Some(t.clone()) } } }
+    .None
+}
+
+test "the walk finds repos, and passes worktrees, hidden folders and what a build makes" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host } {
+        let base = set_up("repo code/shop; repo code/shop/tools/inner; repo a/b/c/d/e/f/g; repo a/b/c/d/e/f/g2/deep; repo .hidden/x; repo Library/x; repo code/shop/node_modules/x; git -C code/shop worktree add -q ../shop.shunt/fix -b fix; mkdir -p empty/.git shut; chmod 000 shut")
+        let found: Vec<str> = []
+        let skipped = walk(base) { w => { if w.repo { found.push(w.at[base.len() + 1..w.at.len()].clone()) }; true } }
+        found.sort_by({ a, b => a.cmp(b) })
+        assert found == ["a/b/c/d/e/f/g", "code/shop", "code/shop/tools/inner"]
+        assert skipped == 1
+        assert has_worktrees("$base/code/shop") && !has_worktrees("$base/a/b/c/d/e/f/g")
+        assert head_of("$base/code/shop") == "main"
+        let _ = sh("chmod 700 '$base/shut'; rm -rf '$base'")
+    }
+}
+
+test "a walk stops when it's told to" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host } {
+        let base = set_up("repo a; repo b; repo c")
+        let seen: u64 = 0
+        let _ = walk(base) { w => { if w.repo { seen += 1 }; !w.repo } }
+        assert seen == 1
+        let _ = sh("rm -rf '$base'")
+    }
+}
+
+test "a broken repo gives git's words, a worktree without a commit doesn't break its repo" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host } {
+        let base = set_up("repo shop; git -C shop worktree add -q --orphan -b bare ../bare; repo bad; echo nonsense >bad/.git/HEAD")
+        assert (tree_in("$base/shop", "$base/bare") ?? { assert false; return }).why is .New
+        assert read_repo("$base/bad", false) is .Broken { .. }
+        let _ = sh("rm -rf '$base'")
+    }
+}
+
+test "make, merge and remove do what the command does" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host } {
+        let base = set_up("repo shop")
+        let shop = "$base/shop"
+        let news = obey(.Make { repo: shop.clone(), name: "fix/a" })
+        assert news.len() == 2 && news[0] is .Read { .. } && news[1] is .Made { .. }
+        assert (tree_in(shop, "$shop.shunt/fix-a") ?? { assert false; return }).why is .New
+        assert obey(.Make { repo: shop.clone(), name: "fix/a" })[0] is .NotMade { .. }
+        assert obey(.Make { repo: shop.clone(), name: "no good" })[0] is .NotMade { .. }
+
+        let path = fork_with_work(shop, "b")
+        let t = tree_in(shop, path) ?? { assert false; return }
+        assert t.alone == 1 && t.ahead == 1 && t.holds() && !t.can_go()
+        match obey(.Merge { repo: shop.clone(), tree: path.clone() })[0] {
+            .Merged { stays, line, copy, .. } => { assert stays.is_empty() && line.contains("merged b into main") && line.contains("and its branch") && copy.len() == 7 },
+            _ => { assert false },
+        }
+        assert sh("cat '$shop/b'; ls '$shop.shunt'") == "b\nfix-a\n"
+
+        // A worktree that holds an ignored file only it has is merged and stays.
+        let c = fork_with_work(shop, "c")
+        let _ = sh("echo x >'$c/run.keep'")
+        match obey(.Merge { repo: shop.clone(), tree: c.clone() })[0] { .Merged { stays, .. } => { assert stays.contains("run.keep") }, _ => { assert false } }
+        assert sh("cat '$c/run.keep' '$shop/c'") == "x\nc\n"
+        let _ = sh("rm -rf '$base'")
+    }
+}
+
+test "a conflict changes nothing and names the files" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host } {
+        let base = set_up("repo shop")
+        let shop = "$base/shop"
+        let path = fork_with_work(shop, "a")
+        let _ = sh("cd '$path' && echo mine >note && git commit -qam mine; cd '$shop' && echo yours >note && git commit -qam yours")
+        match obey(.Merge { repo: shop.clone(), tree: path.clone() })[0] {
+            .Refused { lines, fix, .. } => { assert fix && lines.contains("note") && lines[0].contains("nothing was changed") },
+            _ => { assert false },
+        }
+        assert sh("cat '$shop/note'; git -C '$shop' status --porcelain") == "yours\n"
+        let _ = sh("rm -rf '$base'")
+    }
+}
+
+test "work saved after the page was read is never removed" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host } {
+        let base = set_up("repo shop")
+        let shop = "$base/shop"
+        let path = fork_with_work(shop, "a")
+        let _ = sh("git -C '$shop' merge -q a")
+        assert (tree_in(shop, path) ?? { assert false; return }).can_go()
+        // F1: an agent saves a file while the button says "remove".
+        let _ = sh("echo new >'$path/late.txt'")
+        match obey(.Remove { repo: shop.clone(), tree: path.clone(), seen: .None })[1] { .Refused { lines, .. } => { assert lines.contains("late.txt") }, _ => { assert false } }
+        // F4: the person agrees to lose late.txt, and the agent writes on in that same file.
+        let shown: Vec<str> = []
+        match obey(.Weigh { repo: shop.clone(), tree: path.clone() })[0] { .Weighed { print, tree, .. } => { shown = print.clone(); assert tree.dirty == 1 }, _ => { assert false } }
+        let _ = sh("echo more >>'$path/late.txt'")
+        match obey(.Remove { repo: shop.clone(), tree: path.clone(), seen: .Some(shown.clone()) })[0] { .Weighed { print, changed, .. } => { assert changed.contains("late.txt"); shown = print.clone() }, _ => { assert false } }
+        assert sh("cat '$path/late.txt'") == "new\nmore\n"
+        match obey(.Remove { repo: shop.clone(), tree: path.clone(), seen: .Some(shown.clone()) })[0] { .Removed { copy, .. } => { assert copy.len() == 7 }, _ => { assert false } }
+        assert sh("ls '$shop.shunt'").is_empty()
+        let _ = sh("rm -rf '$base'")
+    }
+}
+
+test "a new folder counts as every file in it" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host } {
+        let base = set_up("repo shop")
+        let shop = "$base/shop"
+        let path = fork_with_work(shop, "a")
+        let _ = sh("mkdir '$path/drafts'; for i in 1 2 3; do echo $$i >'$path/drafts/'$$i; done")
+        match obey(.Weigh { repo: shop.clone(), tree: path.clone() })[0] { .Weighed { tree, .. } => { assert tree.dirty == 3 && tree.files.contains("drafts/1") }, _ => { assert false } }
+        let _ = sh("rm -rf '$base'")
+    }
+}
+
+test "a sweep takes only what can go at that moment, and says why the rest stays" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host } {
+        let base = set_up("repo shop; git -C shop worktree add -q ../mine -b mine")
+        let shop = "$base/shop"
+        let a = fork_with_work(shop, "a")
+        let b = fork_with_work(shop, "b")
+        let _ = sh("git -C '$shop' merge -q a; git -C '$shop' merge -q --no-edit b; echo late >'$b/late'")
+        match obey(.Sweep { repo: shop.clone(), trees: [a.clone(), b.clone(), "$base/mine"] })[0] {
+            .Swept { gone, lines, .. } => { assert gone == [a.clone()] && lines.len() == 3 && lines[0].starts_with("removed 1 and its branch: a ") && lines[1].starts_with("kept b: 1 files") && lines[2].starts_with("kept mine: ") },
+            _ => { assert false },
+        }
+        assert sh("cat '$b/late'; ls '$base'") == "late\nmine\nshop\nshop.shunt\n"
+        let _ = sh("rm -rf '$base'")
+    }
+}
+
+/// Lets the page run until `yes`, for at most `most` seconds.
+@inline
+priv fn until(mut scene: ui.Scene<shunt.view.Msg>, mut desk: Desk, most: u64, yes: shunt.view.State -> bool) -> bool needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + most * 1_000_000_000
+    while std.sys.Clock.now() < end {
+        ui.dispatch_with(mut scene, mut desk, .Frame, desk_draw, desk_on)
+        if yes(desk.page) { return true }
+        std.sys.Clock.sleep(std.time.millis(16))
+    }
+    false
+}
+
+test "the page and its threads: look, go in, make, lose one outside, sweep the last" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host, shunt.Disk } {
+        let base = set_up("repo shop; repo rest")
+        let shop = "$base/shop"
+        let a = fork_with_work(shop, "a")
+        let b = fork_with_work(shop, "b")
+        let _ = sh("git -C '$shop' merge -q a")
+        let mail = std.hot.box_new_shared<Mail>(Mail {})
+        let desk = Desk { page: shunt.view.State { home: base.clone() }, mail: .Some(mail) }
+        let scene = ui.Scene.open<shunt.view.Msg>(4096, 1240.0, 800.0)
+        let good: Vec<bool> = []
+        scope {
+            let finder = fork { seek(mail, base) }
+            let reader = fork { follow(mail) }
+            let worker = fork { hand(mail) }
+            good.push(until(mut scene, mut desk, 20, { s => !s.looking && s.hearts.len() == 2 && s.hearts[0].name == "shop" && s.hearts[0].trees.len() == 2 }))
+            ui.dispatch_with(mut scene, mut desk, .Into(shop.clone()), desk_draw, desk_on)
+            good.push(until(mut scene, mut desk, 10, { s => s.hearts[0].here.contains("main") }))
+            // C3: work an agent does shows up by itself.
+            let _ = sh("echo w >'$a/w'")
+            good.push(until(mut scene, mut desk, 10, { s => s.hearts[0].trees.any({ t => t.path == a && t.dirty == 1 }) }))
+            for m in [shunt.view.Msg.Name, .Naming("c"), .Make] { ui.dispatch_with(mut scene, mut desk, m.clone(), desk_draw, desk_on) }
+            good.push(until(mut scene, mut desk, 20, { s => s.hearts[0].trees.len() == 3 }))
+            // F2: one goes in a terminal.
+            let _ = sh("git -C '$shop' worktree remove --force '$b'")
+            good.push(until(mut scene, mut desk, 10, { s => s.hearts[0].trees.len() == 2 }))
+            // F3: the last ones go.
+            let _ = sh("git -C '$shop' worktree remove --force '$a'; git -C '$shop' worktree remove --force '$shop.shunt/c'")
+            good.push(until(mut scene, mut desk, 10, { s => s.hearts[0].trees.is_empty() }))
+            // A repo that is deleted leaves the vault at the next look.
+            ui.dispatch_with(mut scene, mut desk, .Close, desk_draw, desk_on)
+            let _ = sh("rm -rf '$base/rest'")
+            good.push(until(mut scene, mut desk, 5, { s => s.repo is .None }))
+            ui.dispatch_with(mut scene, mut desk, .Look, desk_draw, desk_on)
+            good.push(until(mut scene, mut desk, 10, { s => !s.looking && s.hearts.len() == 1 }))
+            at_mail<()>(mail, |mut m: Mail| { m.stop = true })
+            std.tasks.Task.join_ok(move finder)
+            std.tasks.Task.join_ok(move reader)
+            std.tasks.Task.join_ok(move worker)
+        }
+        let _ = std.hot.try_box_drop<Mail>(mail)
+        let _ = sh("rm -rf '$base'")
+        assert good == [true, true, true, true, true, true, true, true]
+    }
+}
+
+test "a program that starts after the question needs another press" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host } {
+        let base = set_up("repo shop")
+        let shop = "$base/shop"
+        let path = fork_with_work(shop, "a")
+        let _ = sh("git -C '$shop' merge -q a")
+        let shown: Vec<str> = []
+        match obey(.Weigh { repo: shop.clone(), tree: path.clone() })[0] {
+            .Weighed { print, .. } => shown = print.clone()
+            _ => { assert false }
+        }
+        let cmd = std.sys.command("sleep")
+        cmd.cwd = path.clone()
+        cmd.args = ["60"]
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) catch { _ => { assert false; return } }
+        defer std.sys.IoChild.abort(move child)
+        let t = tree_in(shop, path) ?? { assert false; return }
+        assert !t.can_go() && !t.holds() && t.busy.contains("sleep (")
+        match obey(.Remove { repo: shop.clone(), tree: path.clone(), seen: .Some(shown.clone()) })[0] {
+            .Weighed { print, tree, changed, .. } => {
+                assert changed.contains("sleep (") && tree.busy == t.busy
+                shown = print.clone()
+            }
+            _ => { assert false }
+        }
+        assert obey(.Remove { repo: shop.clone(), tree: path.clone(), seen: .Some(shown) })[0] is .Removed { .. }
+        let _ = sh("rm -rf '$base'")
+    }
+}

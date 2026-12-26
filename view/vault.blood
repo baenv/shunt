@@ -1,0 +1,276 @@
+/// The first page: one heart for each repo.
+namespace shunt.view
+
+const SIDE: f32 = 292.0
+
+/// Where a heart is, before scrolling.
+@derive(Copy) struct Spot { ix: u64, x: f32, y: f32, size: f32, cw: f32 }
+
+struct Plan { narrow: bool, left: f32, right: f32, cols: u64, large: Vec<Spot>, rest: Vec<Spot>, rest_cols: u64, end: f32, most: f32 }
+
+/// The more work, the bigger, in few sizes, as the light of each has to be worked out.
+fn size_of(h: Heart) -> f32 {
+    let s = 30.0 + 10.1 * std.f32.ln(1.0 + h.weight().to_f32())
+    30.0 + 4.0 * std.f32.floor(std.num.min(s - 30.0, 28.0) / 4.0 + 0.5)
+}
+
+/// The room above the hearts that doesn't scroll.
+priv fn head(narrow: bool) -> f32 { if narrow { 126.0 } else { 92.0 } }
+
+/// Where every heart of the vault is. The way into a repo starts from here too.
+fn plan(s: State, w: f32, h: f32) -> Plan {
+    let narrow = w < 900.0
+    let (left, right): (f32, f32) = (if narrow { 24.0 } else { SIDE }, w - 28.0)
+    let cols = std.num.max(((right - left) / 220.0).to_u64(), 2)
+    let cw = (right - left) / cols.to_f32()
+    let out = Plan { narrow, left, right, cols, large: [], rest: [], rest_cols: if narrow { 3 } else { 4 }, end: 0.0, most: 0.0 }
+    let large = [i for i in 0..s.hearts.len() if s.hearts[i].large() && s.fits(s.hearts[i])]
+    let rest = [i for i in 0..s.hearts.len() if !s.hearts[i].large() && s.fits(s.hearts[i])]
+    let y: f32 = if narrow { 206.0 } else { 176.0 }
+    let deep: u64 = 1
+    for k in 0..large.len() {
+        let h: view Heart = s.hearts[large[k]]
+        out.large.push(Spot { ix: large[k], x: left + cw * ((k % cols).to_f32() + 0.5), y, size: size_of(h), cw })
+        deep = std.num.max(deep, (h.trees.len() + 9) / 10)
+        if k % cols == cols - 1 || k + 1 == large.len() { y += 222.0 + (deep - 1).to_f32() * 18.0; deep = 1 }
+    }
+    out.end = if large.is_empty() { if narrow { 130.0 } else { 100.0 } } else { y - 62.0 }
+    let rw = (right - left) / out.rest_cols.to_f32()
+    for k in 0..rest.len() { out.rest.push(Spot { ix: rest[k], x: left + (k % out.rest_cols).to_f32() * rw + 9.0, y: out.end + 58.0 + (k / out.rest_cols).to_f32() * 30.0, size: 11.0, cw: rw }) }
+    let foot = if rest.is_empty() { y - 30.0 } else { out.end + 58.0 + ((rest.len() + out.rest_cols - 1) / out.rest_cols).to_f32() * 30.0 }
+    out.most = std.num.max(foot - h, 0.0)
+    out
+}
+
+/// Where the heart of `path` is on the screen, for the way in and out. The middle of the page when a search hides it.
+fn spot_of(s: State, path: str, w: f32, h: f32) -> (f32, f32, f32) {
+    let all = plan(s, w, h)
+    let scroll = std.num.min(s.scroll, all.most)
+    for list in [all.large, all.rest] { for q in list { if s.hearts[q.ix].path == path { return (q.x, q.y - scroll, q.size) } } }
+    (w * 0.5, h * 0.5, 30.0)
+}
+
+/// What a heart says of itself: `2 hold work, 1 can go`.
+fn standing(h: Heart) -> str {
+    let (held, going) = (h.held(), h.going())
+    let out = if held == 0 { "" } else { count(held, "holds work", "hold work") }
+    if going > 0 { out = if out.is_empty() { "$going can go" } else { "$out, $going can go" } }
+    let kept = h.trees.len() - held - going
+    if kept > 0 { out = "${if out.is_empty() { "" } else { "$out, " }}${count(kept, "is kept", "are kept")}" }
+    out
+}
+
+/// How hard a heart knocks now, 0 to 1. Each comes a little after the one before it.
+fn State.knock(s: State, rank: u64) -> f32 {
+    if s.still { return 0.0 }
+    let at = (s.beat + BEAT * 8 - (rank * 9) % BEAT) % BEAT
+    let first = std.f32.exp(0.0 - at.to_f32() / 8.0)
+    if at < 14 { first } else { std.num.max(first, 0.6 * std.f32.exp(0.0 - (at - 14).to_f32() / 9.0)) }
+}
+
+const BEAT: u64 = 66
+
+fn vault(mut v: ui.View<Msg>, s: State, w: f32, h: f32, p: Look) {
+    let all = plan(s, w, h)
+    let scroll = std.num.min(s.scroll, all.most)
+    let away: str = if s.trip is .Some(_) { s.repo.clone() ?? "" } else { "" }
+    for k in 0..all.large.len() { large(mut v, s, all, k, scroll, away, h, p) }
+    if !all.rest.is_empty() { rest(mut v, s, all, scroll, away, h, p) }
+    // What scrolls goes under the head of the page.
+    let top = head(all.narrow)
+    if scroll > 0.0 { block(mut v, "cover", if all.narrow { 0.0 } else { all.left }, 0.0, w, top, p.ground, .None) }
+    stain(mut v, if all.narrow { 300.0 } else { 420.0 }, if all.narrow { 200.0 } else { 330.0 }, if s.still { 0 } else { s.beat }, p)
+    numbers(mut v, s, all, h, p)
+    search(mut v, s, all, p)
+    if s.hearts.is_empty() && !s.looking || !s.find.is_empty() && all.large.is_empty() && all.rest.is_empty() { nobody(mut v, s, all, w, h, p) }
+}
+
+/// The logo, which the torn face has as `*`, and the name.
+priv fn brand(mut v: ui.View<Msg>, size: f32, p: Look) {
+    say(mut v, "logo", "*", 28.0, 82.0, size, MARK, p.accent)
+    say(mut v, "name", "SHUNT", 28.0 + wide("*", size, MARK) + size * 0.2, 82.0, size, MARK, p.accent)
+}
+
+/// The name of the app, what the whole computer holds, and when it looked.
+priv fn numbers(mut v: ui.View<Msg>, s: State, all: Plan, h: f32, p: Look) {
+    let (trees, held, going, back, sized): (u64, u64, u64, u64, bool) = (0, 0, 0, 0, true)
+    let bad: u64 = 0
+    for q in s.hearts {
+        if q.broken() { bad += 1; continue }
+        trees += q.trees.len()
+        for t in q.trees { if t.holds() { held += 1 } else if t.can_go() { going += 1; if t.own is .Some(b) { back += b } else { sized = false } } }
+    }
+    let kept = trees - held - going
+    let total = "${count(s.hearts.len(), "repo", "repos")}, ${count(trees, "worktree", "worktrees")}${if kept > 0 { ", $kept kept" } else { "" }}"
+    let comes = if going == 0 { "" } else if sized && !s.looking { "${space(back)} comes back" } else { "measuring" }
+    let bad_say = "${count(bad, "repo", "repos")} can't be read"
+    let skip_say = "${count(s.skipped, "folder", "folders")} can't be read"
+    if all.narrow {
+        brand(mut v, 44.0, p)
+        if s.hearts.is_empty() { return }
+        let one = count(held, "holds work", "hold work")
+        say(mut v, "held", one, 200.0, 94.0, 13.0, TEXT, p.red)
+        say(mut v, "go", ", $going can go${if comes.is_empty() { "" } else { ", $comes" }}", 200.0 + wide(one, 13.0, TEXT), 94.0, 13.0, TEXT, p.text)
+        let seen = "$total, looked ${ago(s.looked, s.wall)}"
+        let fits = 200.0 + wide(seen, 12.0, TEXT) < all.right - wide("look again r", 12.0, TEXT) - 16.0
+        let two = if s.looking { "$total so far" } else if bad + s.skipped > 0 || !fits { total.clone() } else { seen }
+        say(mut v, "all", two, 200.0, 114.0, 12.0, TEXT, p.dim)
+        if bad + s.skipped > 0 && !s.looking { say(mut v, "bad", ", ${bad + s.skipped} can't be read", 200.0 + wide(two, 12.0, TEXT), 114.0, 12.0, TEXT, p.amber) }
+        if !s.looking { link(mut v, "look", "look again r", all.right - wide("look again r", 12.0, TEXT), 114.0, 12.0, p.body, .Look, p) }
+        return
+    }
+    brand(mut v, 54.0, p)
+    say(mut v, "l1", "every repo on this Mac,", 28.0, 116.0, 13.0, TEXT, p.text)
+    say(mut v, "l2", "and what it still", 28.0, 138.0, 13.0, TEXT, p.text)
+    stamp(mut v, "l3", "holds", 28.0 + wide("and what it still ", 13.0, TEXT), 123.0, p.stamp, p)
+    let _ = para(mut v, "foot", "shunt changes a repo only when you ask. what you ask Claude goes to Claude, with the code it reads. nothing else leaves this Mac.", 28.0, h - 88.0, 226.0, 12.0, TEXT, p.faint)
+    if s.hearts.is_empty() { return }
+    let at = 28.0 + std.num.max(50.0, std.num.max(wide("$held", 34.0, COND), wide("$going", 34.0, COND)) + 14.0)
+    say(mut v, "held", "$held", 28.0, 204.0, 34.0, COND, p.red)
+    say(mut v, "heldw", if held == 1 { "holds work" } else { "hold work" }, at, 203.0, 14.0, TEXT, p.text)
+    say(mut v, "go", "$going", 28.0, 248.0, 34.0, COND, p.text)
+    say(mut v, "gow", "can go", at, 238.0, 14.0, TEXT, p.text)
+    say(mut v, "back", comes, at, 256.0, 12.0, TEXT, p.dim)
+    say(mut v, "all", if s.looking { "$total so far" } else { total }, 28.0, 292.0, 12.0, TEXT, p.dim)
+    let y: f32 = 316.0
+    if bad > 0 { say(mut v, "bad", bad_say, 28.0, y, 12.0, TEXT, p.amber); y += 18.0 }
+    if s.skipped > 0 && !s.looking { say(mut v, "skip", skip_say, 28.0, y, 12.0, TEXT, p.amber) }
+}
+
+/// The search field, and beside it when it looked, or how it's getting on.
+priv fn search(mut v: ui.View<Msg>, s: State, all: Plan, p: Look) {
+    let busy = !s.find.is_empty()
+    let (x, fw): (f32, f32) = if all.narrow { (200.0, all.right - 200.0) } else { (all.left, 330.0) }
+    put(mut v, "find", x, 36.0, fw, 36.0) { mut v =>
+        let st = v.style(ui.Style {
+            font: ui.Font.sized(13.0, TEXT), color: .Some(if busy { p.text } else { p.faint }), caret_ink: .Some(p.red), corners: .Sharp
+            pad: ui.Insets { left: 38.0, right: 10.0, top: 8.0, bottom: 8.0 }, bg: .Some(p.paper), border_w: 1.0
+            border: .Some(if busy { p.red } else { p.edge }), hover_border: .Some(p.dim), pressed_border: .Some(p.red)
+        })
+        v.field("q", "find a repo", s.find, ui.FieldSpec { w: .Fixed(fw), h: .Fixed(36.0), style: st }) { move t => .Find(move t) }
+        v.on_input { move e => match e.kind { .Focus => .Send(.Typing(true)), .Blur => .Send(.Typing(false)), _ => .Pass } }
+        v.stack("lens", ui.Box { w: .Fixed(34.0), h: .Fixed(36.0) }) { mut v => v.decorative(); v.canvas_static("c", ui.Size { w: 34.0, h: 36.0 }) { mut c => lens(mut c, p.faint) } }
+        if !busy && !s.typing { say_to(mut v, "hot", "/", fw - 14.0, 23.0, 12.0, TEXT, p.faint) }
+    }
+    if busy { link(mut v, "clear", "clear [esc]", x + fw - 14.0 - wide("clear [esc]", 12.0, TEXT), 59.0, 12.0, p.dim, .Find(""), p) }
+    if s.looking {
+        if !all.narrow { say_to(mut v, "place", clip("looking in ${s.tilde(s.place)}", room(all.right - x - fw - 20.0, 13.0)), all.right, 59.0, 13.0, TEXT, p.red) }
+        // It can't know how much is left, so the blood runs through instead of filling.
+        let y: f32 = if all.narrow { 124.0 } else { 86.0 }
+        let r = Run { x0: all.left, y0: y, x1: all.right, y1: y }
+        vessel(mut v, "way", r, 2.0, .Dry, 1.0, p)
+        if !s.still { flood(mut v, r, 2.6, s.beat, r.x1, p) }
+    } else if !all.narrow {
+        let bw = button_wide("look again", "r")
+        let _ = button(mut v, "look", "look again", all.right - bw, 37.0, .Plain, "r", .Look, p)
+        if s.looked > 0 { say_to(mut v, "when", "looked ${ago(s.looked, s.wall)}", all.right - bw - 12.0, 59.0, 12.0, TEXT, p.faint) }
+    }
+}
+
+/// A magnifying glass, in dots.
+priv fn lens(mut c: ui.canvas.Ctx, ink: ui.Color) {
+    for k in 0..20u64 { let a = k.to_f32() * 0.314159; dot(mut c, 18.0 + 5.0 * std.f32.cos(a), 17.0 + 5.0 * std.f32.sin(a), 0.9, ink) }
+    for k in 0..5u64 { dot(mut c, 22.0 + k.to_f32(), 21.0 + k.to_f32(), 0.9, ink) }
+}
+
+/// A repo with worktrees: its heart, its name, what it holds, and a drop for each worktree.
+priv fn large(mut v: ui.View<Msg>, s: State, all: Plan, k: u64, scroll: f32, away: str, tall: f32, p: Look) {
+    let q = all.large[k]
+    let r: view Heart = s.hearts[q.ix]
+    let y = q.y - scroll
+    let gone = away == r.path
+    let deep = ((r.trees.len() + 9) / 10).to_f32()
+    let (top, high) = (y - 78.0, 194.0 + deep * 18.0)
+    let from = std.num.max(top, if scroll > 0.0 { head(all.narrow) } else { 0.0 })
+    if top > tall || top + high <= from { return }
+    put(mut v, "h${r.path}", q.x - q.cw * 0.5 + 4.0, from, q.cw - 8.0, top + high - from) { mut v =>
+        hit(mut v, "${r.name}, ${if r.broken() { "can't be read" } else { standing(r) }}", ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.wash), pressed_bg: .Some(p.paper) }, .Into(r.path.clone()))
+        // The wheel stops at the nearest node with an `on_input`, so each heart hands it on itself.
+        v.on_input { move e => match e.kind { .Focus => .Send(.Near(r.path.clone())), .Wheel { dy, .. } => .Send(.Wheel(dy, all.most)), _ => .Pass } }
+    }
+    let held = r.held()
+    if !gone { organ(mut v, "o${r.path}", q.x, y, q.size, if held > 0 { s.knock(k) } else { 0.0 }, held == 0 || r.broken(), s.glows, p) }
+    if gone { return }
+    let n = room(q.cw - 16.0, 12.0)
+    say_mid(mut v, "n${r.path}", clip_mid(r.name, room(q.cw - 16.0, 14.0)), q.x, y + 78.0, 14.0, BOLD, p.text)
+    let at = y + 96.0
+    let twin = !s.find.is_empty() || s.hearts.count({ o => o.name == r.name && o.large() }) > 1
+    if twin { say_mid(mut v, "f${r.path}", clip_mid(s.tilde(std.path.parent(r.path) ?? ""), n), q.x, at, 12.0, TEXT, p.faint); at += 17.0 }
+    if r.broken() { say_mid(mut v, "s${r.path}", "can't be read", q.x, at, 12.0, TEXT, p.amber); return }
+    say_mid(mut v, "s${r.path}", clip(standing(r), n), q.x, at, 12.0, TEXT, p.body)
+    // Those that hold work come first, as in its page.
+    let i: u64 = 0
+    let count = r.trees.len()
+    for wet in [true, false] { for t in r.trees {
+        if t.holds() != wet { continue }
+        let row = i / 10
+        let of = std.num.min(count - row * 10, 10)
+        drop(mut v, "d$i${r.path}", q.x + ((i % 10).to_f32() - (of - 1).to_f32() * 0.5) * 20.0, at + 20.0 + row.to_f32() * 19.0, Drop { lit: wet, dots: 7.0, pitch: 1.22 }, p)
+        i += 1
+    } }
+}
+
+/// The repos without worktrees, small, in a table.
+priv fn rest(mut v: ui.View<Msg>, s: State, all: Plan, scroll: f32, away: str, tall: f32, p: Look) {
+    let y = all.end - scroll
+    if y > 0.0 { rule(mut v, "restline", all.left, y, all.right - all.left, p) }
+    say(mut v, "rest", "AT REST", all.left, y + 30.0, 17.0, COND, p.text)
+    say(mut v, "restn", "${all.rest.count { q => s.hearts[q.ix].stand is .Read }} without worktrees", all.left + 74.0, y + 30.0, 12.0, TEXT, p.faint)
+    for q in all.rest {
+        let r: view Heart = s.hearts[q.ix]
+        let at = q.y - scroll
+        if at < head(all.narrow) + 14.0 && scroll > 0.0 || at > tall + 14.0 { continue }
+        put(mut v, "h${r.path}", q.x - 13.0, at - 14.0, q.cw - 4.0, 28.0) { mut v =>
+            let near = v.is_hovered(v.scope_id().child("b"))
+            hit(mut v, "${r.name}, no worktrees", ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.wash), pressed_bg: .Some(p.paper) }, .Into(r.path.clone()))
+            v.on_input { move e => match e.kind { .Focus => .Send(.Near(r.path.clone())), .Wheel { dy, .. } => .Send(.Wheel(dy, all.most)), _ => .Pass } }
+            let twin = !s.find.is_empty() || s.hearts.count({ o => o.name == r.name }) > 1
+            let name = if twin { "${leaf(std.path.parent(r.path) ?? "")}/${r.name}" } else { r.name.clone() }
+            v.stack("f", ui.Box { h: .Fill }) { mut v => v.decorative(); say(mut v, "t", clip_mid(name, room(q.cw - 44.0, 13.0)), 32.0, 19.0, 13.0, TEXT, if near { p.text } else { p.dim }) }
+        }
+        if away != r.path { organ(mut v, "o${r.path}", q.x, at, 11.0, 0.0, true, s.glows, p) }
+    }
+}
+
+/// Nothing to show: no repo at all, or none that fits the search.
+priv fn nobody(mut v: ui.View<Msg>, s: State, all: Plan, w: f32, h: f32, p: Look) {
+    let x = if all.narrow { w * 0.5 } else { w * 0.5 + 120.0 }
+    let y = h * 0.5
+    let n = room(all.right - all.left - 20.0, 12.0)
+    drop(mut v, "none", x, y - 70.0, Drop { lit: false, dots: 10.0, pitch: 3.36 }, p)
+    if !s.find.is_empty() {
+        say_mid(mut v, "none1", clip("no repo has \"${std.text.trim(s.find)}\" in its name or folder.", room(all.right - all.left - 20.0, 14.0)), x, y + 6.0, 14.0, TEXT, p.text)
+        say_mid(mut v, "none2", "${count(s.hearts.len(), "repo", "repos")} without the search.", x, y + 30.0, 12.0, TEXT, p.dim)
+        let _ = button(mut v, "nonego", "clear search", x - button_wide("clear search", "") * 0.5, y + 50.0, .Plain, "", .Find(""), p)
+        return
+    }
+    say_mid(mut v, "none1", "no git repo in your home folder.", x, y + 6.0, 14.0, TEXT, p.text)
+    let at = y + 30.0
+    let k: u64 = 0
+    for l in wrap("shunt looked 7 folders deep, but not in Library, hidden folders and what a build makes.", n) { say_mid(mut v, "none2$k", l, x, at, 12.0, TEXT, p.dim); at += 19.0; k += 1 }
+    if s.skipped > 0 { for l in wrap("${count(s.skipped, "folder", "folders")} can't be read. allow them in System Settings, Privacy, Files and Folders.", n) { say_mid(mut v, "none2$k", l, x, at, 12.0, TEXT, p.amber); at += 19.0; k += 1 } }
+    let _ = button(mut v, "nonego", "look again", x - button_wide("look again", "") * 0.5, at, .Plain, "", .Look, p)
+}
+
+/// What the arrow keys do: the heart to go to, and how far to scroll so that it can be seen.
+fn vault_step(s: State, all: Plan, h: f32, key: ui.KeyIn) -> Option<Msg> {
+    let list = [q for q in all.large]
+    for q in all.rest { list.push(q) }
+    if list.is_empty() { return .None }
+    let here: Option<u64> = if s.at is .Some(a) { list.find_index { q => s.hearts[q.ix].path == a } } else { .None }
+    let to: u64 = if here is .Some(i) {
+        let n = all.large.len()
+        let cols = if i < n { all.cols } else { all.rest_cols }
+        match key {
+            .Left => if i > 0 { i - 1 } else { i }
+            .Right => std.num.min(i + 1, list.len() - 1)
+            .Down => if i < n && i + cols >= n { if n < list.len() && i / cols == (n - 1) / cols { n } else { n - 1 } } else { std.num.min(i + cols, list.len() - 1) }
+            _ => if i >= n && i - n < cols { if n > 0 { n - 1 } else { i } } else if i >= cols { i - cols } else { i }
+        }
+    } else { 0 }
+    let q = list[to]
+    let (up, down): (f32, f32) = if to < all.large.len() { (90.0, 130.0) } else { (24.0, 24.0) }
+    let scroll = std.num.min(s.scroll, all.most)
+    scroll = std.num.max(std.num.min(scroll, q.y - up - head(all.narrow)), q.y + down - h)
+    .Some(.At(s.hearts[q.ix].path.clone(), std.num.clamp(scroll, 0.0, all.most)))
+}

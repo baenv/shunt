@@ -1,0 +1,154 @@
+namespace shunt
+
+test "reads the main checkout, a branch with a slash and a detached fork" {
+    let list = parse_worktrees("worktree /r/app\0HEAD aa\0branch refs/heads/main\0\0worktree /r/app.shunt/fix-ui\0HEAD bb\0branch refs/heads/fix/ui\0\0worktree /r/x y\0HEAD cc\0detached\0\0")
+    assert list.len() == 3
+    assert list[0] == Worktree { path: "/r/app", head: "aa", branch: "main" }
+    assert list[1].branch == "fix/ui"
+    assert list[2] == Worktree { path: "/r/x y", head: "cc" }
+}
+
+test "reads a bare repository and nothing" {
+    assert parse_worktrees("worktree /r/app.git\0bare\0\0")[0].bare
+    assert parse_worktrees("").is_empty()
+}
+
+test "a folder is not inside one that only starts like it" {
+    assert is_within("/r/app/x", "/r/app")
+    assert is_within("/r/app", "/r/app")
+    assert !is_within("/r/app2", "/r/app")
+}
+
+test "names" {
+    assert folder_of("fix/ui/a") == "fix-ui-a"
+    assert is_settings("apps/web/.env.local")
+    assert !is_settings("apps/env/log.txt")
+    assert is_rebuilt("target", []) && is_rebuilt("x.log", []) && !is_rebuilt("out", []) && is_rebuilt("out", ["out"])
+    assert show_some(["a", "b", "c", "d", "e"]) == "a, b, c, 2 more"
+    assert show_some(["a"]) == "a"
+    assert show_ms(840) == "840 ms"
+    assert show_ms(2350) == "2.3 s"
+}
+
+test "no commit message can break out of the page" {
+    let facts = Facts { name: "a", path: "/a", branch: "main", head: "x", read: 1, forks: [ForkFacts { branch: "b", path: "/b", head: "y", ours: true, dirty: 0, alone: 0, only: 0, some: [], ahead: 0, behind: 0, last: 1, subject: "</script><b>$$x", own: .None }] }
+    let page = map_page(facts)
+    assert !page.contains("</script><b>")
+    assert page.contains("\\u003c/script>\\u003cb>$$x")
+    assert !page.contains("/*DATA*/")
+}
+
+test "the index and a commit name a file alike" {
+    assert parse_files("100644 aa 0\ta b\0120000 bb 0\tlink\0100644 cc 2\tclash\0") == ["100644 aa\ta b"]
+    assert parse_files("100644 blob aa\ta b\0160000 commit bb\tsub\0") == ["100644 aa\ta b"]
+}
+
+test "a print names what was written, though the counts are the same" {
+    let seen: Vec<str> = ["aa 2 true\tits commits", "10 5\tsrc/a b", "4 7\tnotes"]
+    assert changed_since(seen, seen).is_empty()
+    assert changed_since(seen, ["aa 2 true\tits commits", "10 6\tsrc/a b", "4 7\tnotes"]) == ["src/a b"]
+    assert changed_since(seen, ["bb 2 true\tits commits", "10 5\tsrc/a b", "9 9\tnew"]) == ["its commits", "new", "notes"]
+}
+
+test "lsof fields keep paths and decode escaped bytes" {
+    let all = parse_lsof("p10\nR1\ncshunt\nfcwd\nn/tmp\np12\nR10\ncgit\nn/tmp/a\np13\nR10\nclsof\nn/tmp/a\np14\nR10\ncclaude\nn/tmp/a/\\xc3\\xa9 \\341\\272\\247\\t'\"\\\\x\np15\nR1\ncsleep\nn/tmp/a2\n")
+    assert all.len() == 10 && all[7].path == "/tmp/a/é ầ\t'\"\\x"
+    let ps = Programs { own: "10", all }
+    assert ps.in_tree("/tmp/a", true) == ["claude (14)"]
+    assert ps.in_tree("/tmp/a2", false) == ["sleep (15)"]
+    assert running(Programs {}.in_tree("/tmp", false)) == "can't read running programs"
+}
+
+test "only named removals skip the parents of shunt" {
+    let ps = Programs { own: "3", all: parse_lsof("p1\nR0\ncsh\nn/a\np2\nR1\nczsh\nn/a\np3\nR2\ncshunt\nn/a\n") }
+    assert ps.in_tree("/a", true).is_empty()
+    assert running(ps.in_tree("/a", false)) == "sh (1), zsh (2) are running in it"
+}
+
+test "only helpers descended from our git and lsof are skipped" {
+    let ps = Programs { own: "1", all: parse_lsof("p1\nR0\ncshunt\nn/\np4\nR3\ncfilter\nn/a\np3\nR2\ncsh\nn/a\np2\nR1\ncgit\nn/a\np5\nR1\nclsof\nn/a\np6\nR5\nchelper\nn/a\np7\nR1\ncclaude\nn/\np8\nR7\ncgit\nn/a\np9\nR0\ncgit\nn/a\n") }
+    assert ps.in_tree("/a", false) == ["git (8)", "git (9)"]
+}
+
+test "a program is named once, however much it has open, and Spotlight never" {
+    let ps = Programs { own: "1", all: parse_lsof("p1\nR0\ncshunt\nn/\np2\nR9\ncnode\nn/a\nn/a/x\nn/b\np3\nR9\ncmdworker_shared\nn/a/x\n") }
+    assert ps.in_tree("/a", false) == ["node (2)"]
+}
+
+test "programs of others count by their command line" {
+    let outside = parse_ps("    1     0 /sbin/launchd\n   10   501 shunt ls\n   20   501 vim /a\n   30     0 /usr/bin/vim /a/x y\n", "10")
+    assert outside.len() == 2
+    let ps = Programs { own: "10", all: parse_lsof("p10\nR0\ncshunt\nn/\n"), outside }
+    assert ps.in_tree("/a", false) == ["vim (30)"]
+    assert parse_ps("", "10").is_empty()
+}
+
+test "a command line names a folder only as a whole" {
+    assert names_path("vim /r/a", "/r/a") && names_path("x --dir=/r/a/b", "/r/a") && names_path("x '/r/a'", "/r/a") && names_path("/r/a/bin/x", "/r/a")
+    assert !names_path("vim /r/a2", "/r/a") && !names_path("vim /q/r/a", "/r/a") && !names_path("vim", "/r/a")
+    assert names_path("vim /r/a2 /r/a", "/r/a")
+}
+
+test "the folders of an editor's window" {
+    assert window_folders("{\n  \"folder\": \"file:///a%20b/%C3%A9\"\n}") == ["/a b/é"]
+    assert window_folders("{\"folder\":\"vscode-remote://ssh/a\"}").is_empty() && window_folders("").is_empty()
+    assert listed_folders("{ // two\n \"folders\": [ { \"path\": \"../a b\" }, { \"name\": \"x\", \"path\" : \"/c\" }, { \"uri\": \"file:///d%20e\" } ] }") == ["/d e", "../a b", "/c"]
+}
+
+test "letters of more than one byte beside a path" {
+    assert !names_path("vim /r/aé", "/r/a") && !names_path("vim é/r/a/é/r/a", "/x") && names_path("é /r/a", "/r/a")
+    assert names_path("cc -I/r/a", "/r/a") && names_path("open file:///r/a/s", "/r/a")
+}
+
+test "what takes work back and what only goes on with it" {
+    let head = "diff --git a/s b/s\nindex 1..2 100644\n--- a/s\n+++ b/s\n"
+    let work = "$head@@ -5 +5 @@\n-old\n+new\n@@ -9,0 +10,3 @@\n+one\n+two\n+three\n"
+    assert !takes_back(work, [], [], "", true) && !takes_back(work, [], [], "$head@@ -5 +5 @@\n-new\n+newer\n", true)
+    // Its old line is back, alone or with others around it, or after another edit.
+    assert takes_back(work, [], [], "$head@@ -5 +5 @@\n-new\n+old\n", true)
+    assert takes_back(work, [], [], "$head@@ -4,3 +4,4 @@\n-a\n-new\n-b\n+c\n+  old\n+d\n+e\n", true)
+    assert takes_back(work, [], [], "$head@@ -5 +5 @@\n-new\n+newer\n$head@@ -5 +5 @@\n-newer\n+old\n", true)
+    // A line it added is gone, also when that was edited first.
+    assert takes_back(work, [], [], "$head@@ -11 +10,0 @@\n-two\n", true)
+    assert takes_back(work, [], [], "$head@@ -11 +11 @@\n-two\n+TWO\n$head@@ -11 +10,0 @@\n-TWO\n", true)
+    assert !takes_back(work, [], [], "$head@@ -1 +0,0 @@\n-other\n", true)
+    assert takes_back("$head@@ -2 +2 @@\n-\n+FIX\n", [], [], "$head@@ -2 +2 @@\n-FIX\n+\n", true)
+    // What main had before counts in its own file, unless files moved. What the branch removed counts in any.
+    let there = "diff --git a/t b/t\n@@ -1 +1 @@\n-x\n+mine\n"
+    assert !takes_back(work, ["diff --git a/s b/s\0mine"], [], there, true) && takes_back(work, ["\0mine"], [], there, false)
+    assert takes_back(work, [], [], "diff --git a/t b/t\n@@ -1 +1 @@\n-x\n+old\n", true)
+    // A bracket among words doesn't count, unless they replace the work.
+    assert takes_back("$head@@ -2 +2 @@\n-\n+FIX\n", [], [], "$head@@ -1,2 +1,2 @@\n-x\n-FIX\n+X\n+\n", true)
+    let bracket = "$head@@ -5 +4,0 @@\n-}\n"
+    assert takes_back(bracket, [], [], "$head@@ -4,0 +5 @@\n+}\n", true)
+    assert !takes_back(bracket, [], [], "$head@@ -7,0 +8,2 @@\n+more\n+}\n", true)
+    // Text that looks like a header is still text.
+    assert !takes_back(work, [], [], "$head@@ -1 +1 @@\n--- a/x\n+++ b/x\n", true)
+    for what in ["old mode 100755\nnew mode 100644", "new file mode 100644", "deleted file mode 100644"] { assert takes_back(work, [], [], "diff --git a/s b/s\n$what\n", true) }
+}
+
+test "what main had of its own before the work counts as removed" {
+    let head = "diff --git a/s b/s\n--- a/s\n+++ b/s\n"
+    let work = "$head@@ -5 +5 @@\n-ten\n+sixty\n"
+    let landing = "commit a\n\n$head@@ -5 +5 @@\n-ten\n+twenty\n@@ -9 +8,0 @@\n-x\n@@ -12 +10,0 @@\n-}\ncommit b\n\n$head@@ -5,2 +5 @@\n-twenty\n-)\n+sixty\n"
+    assert replaced(work, landing, false) == ["\0ten", "\0x", "\0twenty", "\0)"]
+    assert takes_back(work, replaced(work, landing, false), [], "$head@@ -5 +5 @@\n-sixty\n+twenty\n", false)
+}
+
+priv fn after(log: str) -> Option<Vec<str>> {
+    names_since(log.split("|"), ["s"])
+}
+
+test "a file moved only if nothing else could be it" {
+    let del = "\n:100644 000000 aa 00 D"
+    let add = ":000000 100644 00 aa A"
+    assert after("|$del|s|$add|t||\n:100644 100644 aa bb M|t") == .Some(["s", "t"])
+    assert after("|$del|s|$add|t||$del|t|$add|u") == .Some(["s", "t", "u"])
+    assert after("|$del|s|$add|t||$del|t|$add|s") is .None
+    assert after("|$del|s") is .None
+    assert after("|$del|s|:000000 100644 00 bb A|t") is .None
+    assert after("|$del|s|$add|t|$add|copy") is .None
+    assert after("|$del|s|$del|twin|$add|t") is .None
+    assert after("|$del|other") == .Some(["s"])
+    assert after("") == .Some(["s"])
+}

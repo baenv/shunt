@@ -1,0 +1,224 @@
+/// The heart that stands for a repo: a real one, seen from the front, printed in dots of ink.
+/// From marrow (github.com/baenv/marrow, MIT), as are `ink.blood` and most of `fx.blood`.
+namespace shunt.view
+
+/// A piece of it: a tube or a lump from `(x0, y0)` to `(x1, y1)`, `r0` and `r1` thick, `z` towards the eye.
+/// `pump` is how much it swells on a beat, `tint` how much lighter its blood is, and an `open` one is cut at its
+/// far end, so you look into it.
+@derive(Copy) struct Flesh { x0: f32, y0: f32, r0: f32, x1: f32, y1: f32, r1: f32, z: f32, pump: f32, tint: f32, open: bool }
+
+const FLESH: [Flesh; 17] = [
+    // The great vein, from above and from below.
+    Flesh { x0: -0.38, y0: -0.34, r0: 0.125, x1: -0.34, y1: -0.9, r1: 0.1, z: -0.06, pump: 0.1, tint: -0.1, open: true }
+    Flesh { x0: -0.21, y0: 0.55, r0: 0.1, x1: -0.21, y1: 0.8, r1: 0.095, z: -0.45, pump: 0.1, tint: -0.22, open: true }
+    // The aorta: up, over and down behind, and its three branches.
+    Flesh { x0: -0.14, y0: -0.36, r0: 0.15, x1: -0.1, y1: -0.64, r1: 0.165, z: 0.06, pump: 0.2, tint: 0.04, open: false }
+    Flesh { x0: -0.1, y0: -0.64, r0: 0.165, x1: 0.09, y1: -0.76, r1: 0.16, z: 0.05, pump: 0.2, tint: 0.04, open: false }
+    Flesh { x0: 0.09, y0: -0.76, r0: 0.16, x1: 0.29, y1: -0.65, r1: 0.14, z: 0.0, pump: 0.2, tint: 0.02, open: false }
+    Flesh { x0: 0.29, y0: -0.65, r0: 0.14, x1: 0.37, y1: -0.42, r1: 0.12, z: -0.16, pump: 0.2, tint: -0.04, open: false }
+    Flesh { x0: -0.05, y0: -0.8, r0: 0.075, x1: -0.15, y1: -1.06, r1: 0.068, z: 0.02, pump: 0.2, tint: 0.0, open: true }
+    Flesh { x0: 0.05, y0: -0.86, r0: 0.055, x1: 0.04, y1: -1.08, r1: 0.052, z: -0.06, pump: 0.2, tint: -0.06, open: true }
+    Flesh { x0: 0.14, y0: -0.84, r0: 0.068, x1: 0.19, y1: -1.05, r1: 0.062, z: 0.0, pump: 0.2, tint: 0.0, open: true }
+    // The vessels of the lungs, cut short.
+    Flesh { x0: 0.2, y0: -0.44, r0: 0.15, x1: 0.6, y1: -0.54, r1: 0.088, z: -0.02, pump: 0.18, tint: 0.0, open: true }
+    Flesh { x0: 0.4, y0: -0.34, r0: 0.1, x1: 0.6, y1: -0.37, r1: 0.068, z: -0.1, pump: 0.12, tint: -0.08, open: true }
+    // The right atrium and its ear, then the ear of the left one.
+    Flesh { x0: -0.38, y0: -0.2, r0: 0.2, x1: -0.46, y1: 0.03, r1: 0.185, z: 0.08, pump: 0.1, tint: -0.04, open: false }
+    Flesh { x0: -0.3, y0: -0.26, r0: 0.12, x1: -0.22, y1: -0.24, r1: 0.08, z: 0.24, pump: 0.1, tint: 0.0, open: false }
+    Flesh { x0: 0.38, y0: -0.26, r0: 0.13, x1: 0.5, y1: -0.13, r1: 0.09, z: 0.2, pump: 0.1, tint: -0.02, open: false }
+    // The ventricles, the left one in front.
+    Flesh { x0: 0.2, y0: 0.16, r0: 0.43, x1: 0.33, y1: 0.69, r1: 0.29, z: 0.06, pump: -0.09, tint: -0.04, open: false }
+    Flesh { x0: -0.05, y0: 0.18, r0: 0.52, x1: 0.27, y1: 0.64, r1: 0.33, z: 0.0, pump: -0.09, tint: -0.04, open: false }
+    // The trunk to the lungs.
+    Flesh { x0: 0.0, y0: -0.12, r0: 0.23, x1: 0.2, y1: -0.44, r1: 0.155, z: 0.2, pump: 0.2, tint: 0.02, open: false }
+]
+
+/// The first of the ventricles above, which are the last pieces but the trunk. They carry the arteries.
+const VENTRICLE: u64 = 14
+const TRUNK: u64 = 16
+const ATRIUM: u64 = 11
+
+/// The arteries on its surface, as short straight pieces: from, to, and how thick.
+const THREADS: [(f32, f32, f32, f32, f32); 23] = [
+    (0.27, -0.16, 0.25, 0.1, 0.024), (0.25, 0.1, 0.22, 0.36, 0.024), (0.22, 0.36, 0.26, 0.62, 0.02),
+    (0.26, 0.62, 0.32, 0.84, 0.015), (0.25, 0.06, 0.42, 0.24, 0.016), (0.42, 0.24, 0.5, 0.5, 0.014),
+    (0.22, 0.34, 0.36, 0.56, 0.015), (0.36, 0.56, 0.44, 0.76, 0.013), (0.25, 0.02, 0.02, 0.06, 0.016),
+    (0.02, 0.06, -0.18, 0.2, 0.014), (0.23, 0.24, 0.06, 0.42, 0.015), (0.06, 0.42, 0.0, 0.64, 0.013),
+    (-0.42, 0.04, -0.24, 0.08, 0.015), (-0.24, 0.08, -0.12, 0.22, 0.013), (-0.44, 0.08, -0.36, 0.38, 0.015),
+    (-0.36, 0.38, -0.14, 0.62, 0.014), (-0.14, 0.62, 0.06, 0.8, 0.013), (-0.36, 0.38, -0.2, 0.42, 0.012),
+    (-0.2, 0.42, -0.1, 0.52, 0.012), (0.02, 0.06, 0.0, 0.24, 0.012), (0.42, 0.24, 0.38, 0.38, 0.012),
+    (0.27, 0.72, 0.14, 0.82, 0.012), (0.5, 0.5, 0.52, 0.64, 0.012)
+]
+
+/// Where the wet muscle catches the light: the middle, how wide and high, how bright.
+const SHEEN: [(f32, f32, f32, f32, f32); 4] = [
+    (0.38, 0.1, 0.1, 0.16, 0.42), (-0.24, 0.2, 0.16, 0.12, 0.36), (0.4, 0.44, 0.07, 0.16, 0.2), (-0.02, 0.36, 0.12, 0.1, 0.16)
+]
+
+/// How far along the line from `a` to `b` the point `(x, y)` is, 0 to 1.
+priv fn along(x: f32, y: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let (dx, dy) = (bx - ax, by - ay)
+    ui.clamp01(((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy))
+}
+
+/// What of the heart a level line can meet, so that its points need not try the rest.
+struct Slice { y: f32, flesh: Vec<u64>, sheen: Vec<(f32, f32, f32, f32, f32)>, threads: Vec<(f32, f32, f32, f32, f32)> }
+
+priv fn meets(y: f32, a: f32, b: f32, room: f32) -> bool { y > std.num.min(a, b) - room && y < std.num.max(a, b) + room }
+
+fn slice(y: f32) -> Slice {
+    let s = Slice { y, flesh: [], sheen: [], threads: [] }
+    // No piece swells by more than a fifth, an artery's shadow is 0.03 wide, and past three widths a sheen is nothing.
+    for q in 0..FLESH.len() { let f = FLESH[q]; if meets(y, f.y0, f.y1, std.num.max(f.r0, f.r1) * 1.2) { s.flesh.push(q) } }
+    for g in SHEEN { if meets(y, g.1, g.1, g.3 * 3.0) { s.sheen.push(g) } }
+    for t in THREADS { if meets(y, t.1, t.3, t.4 + 0.03) { s.threads.push(t) } }
+    s
+}
+
+/// The light on the heart at `x` on a line across it, in units of its size from its middle, or `.None` beside it.
+/// `knock` is the beat: the ventricles squeeze, and what they fill swells.
+fn Slice.light(row: Slice, x: f32, knock: f32) -> Option<f32> {
+    let y = row.y
+    let (high, which): (f32, u64) = (-9.0, 99)
+    let (nx, ny, nz, tint, mouth): (f32, f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0, 9.0)
+    for q in row.flesh {
+        let f = FLESH[q]
+        let (dx, dy) = (f.x1 - f.x0, f.y1 - f.y0)
+        let t = along(x, y, f.x0, f.y0, f.x1, f.y1)
+        let r = (f.r0 + (f.r1 - f.r0) * t) * (1.0 + f.pump * knock)
+        let (ex, ey) = (x - f.x0 - t * dx, y - f.y0 - t * dy)
+        let d = ex * ex + ey * ey
+        if d >= r * r { continue }
+        // The cut end is an oval, seen a little from the side. Past it there is nothing.
+        let hole: f32 = 9.0
+        if f.open {
+            let long = std.f32.sqrt(dx * dx + dy * dy)
+            let past = ((x - f.x1) * dx + (y - f.y1) * dy) / long
+            let side = ((y - f.y1) * dx - (x - f.x1) * dy) / long
+            hole = (past * past / 0.1764 + side * side) / (r * r)
+            if hole >= 1.0 && past > 0.0 { continue }
+        }
+        let up = std.f32.sqrt(r * r - d)
+        if f.z + up * 0.8 <= high { continue }
+        high = f.z + up * 0.8
+        which = q
+        nx = ex / r
+        ny = ey / r
+        nz = up / r
+        tint = f.tint
+        mouth = hole
+    }
+    if which == 99 { return .None }
+    if mouth < 0.5 { return .Some(0.02) }
+    if mouth < 1.0 { return .Some(0.74) }
+    let lam = std.num.max(0.72 * nz - 0.42 * nx - 0.55 * ny, 0.0)
+    let gloss = lam * lam * lam * lam
+    gloss = gloss * gloss * gloss * gloss
+    let tone = 0.08 + 0.62 * lam + tint + 0.08 * knock + 0.34 * gloss
+    // Round edges fall into the dark, which tells the pieces apart.
+    if nz < 0.36 { tone -= 0.24 }
+    let ventricle = which >= VENTRICLE && which < TRUNK
+    // Muscle runs round it in strands, and the light breaks on them.
+    if ventricle || which == ATRIUM || which == TRUNK {
+        let strand = std.f32.sin((y + x * 0.45 + 0.5 * x * x) * 62.0)
+        tone += strand * (0.03 + 0.13 * gloss)
+        if ventricle { for s in row.sheen {
+            let (ex, ey) = ((x - s.0) / s.2, (y - s.1) / s.3)
+            tone += s.4 * std.f32.exp(0.0 - ex * ex - ey * ey) * (0.55 + 0.75 * strand)
+        } }
+    }
+    if ventricle || which == ATRIUM {
+        // How far from the edge of the nearest artery, which stands up and leaves a shadow on both sides.
+        let near: f32 = 9.0
+        for s in row.threads {
+            let t = along(x, y, s.0, s.1, s.2, s.3)
+            let (ex, ey) = (x - s.0 - t * (s.2 - s.0), y - s.1 - t * (s.3 - s.1))
+            near = std.num.min(near, std.f32.sqrt(ex * ex + ey * ey) - s.4)
+        }
+        if near < 0.0 { tone = std.num.max(tone, 0.46) + 0.26 } else if near < 0.03 { tone -= 0.2 }
+    }
+    .Some(tone)
+}
+
+/// How far the heart reaches from its middle, in units of its size.
+const HEART_UP: f32 = 1.16
+const HEART_DOWN: f32 = 1.0
+const HEART_WIDE: f32 = 0.7
+
+/// The space between its dots.
+const FIBRE: f32 = 2.0
+
+/// The steps its light takes from rest to a knock.
+const FLUSH: u64 = 14
+
+/// The light on row `row` of a heart `size` big, dot by dot, or -9 beside it.
+priv fn lit(row: u64, size: f32, flush: u64) -> Vec<f32> {
+    let shift = if row % 2 == 0 { 0.25 } else { 0.75 }
+    let across = slice((row.to_f32() + 0.5) * FIBRE / size - HEART_UP)
+    [if across.light((i.to_f32() + shift) * FIBRE / size - HEART_WIDE, flush.to_f32() / FLUSH.to_f32()) is .Some(t) { t + 0.1 * (mist(i.to_f32() * 0.28 + 20.0, row.to_f32() * 0.28 + 20.0) - 0.5) } else { -9.0 } for i in 0..(size * HEART_WIDE * 2.0 / FIBRE).to_u64()]
+}
+
+priv fn rows_of(size: f32) -> u64 { (size * (HEART_UP + HEART_DOWN) / FIBRE).to_u64() }
+
+/// The light of a heart of one size, at each step of a beat worked out so far. Every beat goes through the same
+/// few, so each is worked out once, one a frame.
+struct Glow { size: u64, steps: Vec<Vec<Vec<f32>>> }
+
+fn Glow.warm(mut g: Glow) -> bool {
+    if g.steps.len() > FLUSH { return false }
+    let flush = g.steps.len()
+    g.steps.push([lit(row, g.size.to_f32(), flush) for row in 0..rows_of(g.size.to_f32())])
+    true
+}
+
+/// A heart, `size` big, with its middle at `(x, y)`. `beat` is 1 at a knock and falls to 0. It only beats once its
+/// light is worked out. `pale` is one that holds no work. Bands above the window aren't drawn.
+fn organ(mut v: ui.View<Msg>, key: str, x: f32, y: f32, size: f32, beat: f32, pale: bool, glows: Vec<Glow>, p: Look) {
+    let known = glows.find_index { g => g.size.to_f32() == size && g.steps.len() > FLUSH }
+    let flush = if known is .Some(_) { (beat * FLUSH.to_f32()).to_u64() } else { 0 }
+    let inks = if pale { p.drained() } else { p }
+    let w = size * HEART_WIDE * 2.0
+    let rows = rows_of(size)
+    // As many rows as one canvas holds, with room for the ground under them.
+    let fibres = std.num.clamp(250 / ((w / FIBRE).to_u64() + 5), 1, 24)
+    let band = fibres.to_f32() * FIBRE
+    let (left, top) = (x - w * 0.5, y - size * HEART_UP)
+    let bands = (rows + fibres - 1) / fibres
+    let skip = if top < 0.0 { std.num.min((0.0 - top / band).to_u64() + 1, bands) } else { 0 }
+    let rev = 1 | (flush << 1) | ((size * 8.0).to_u64() << 8) | ((if pale { 1u64 } else { 0u64 }) << 7)
+    put(mut v, key, left, top + skip.to_f32() * band, w, (bands - skip).to_f32() * band) { mut v =>
+        v.decorative()
+        v.col("in", ui.Box { w: .Fixed(w) }) { mut v => for b in skip..bands {
+            v.stack_ix(b, ui.Box { w: .Fixed(w), h: .Fixed(band) }) { mut v => v.col_rev("b", rev, ui.Box { w: .Fixed(w), h: .Fixed(band) }) { mut v =>
+                v.canvas_static("c", ui.Size { w, h: band }) { mut c => for r in 0..fibres {
+                    let (row, at) = (b * fibres + r, (r.to_f32() + 0.5) * FIBRE)
+                    if row >= rows { break }
+                    if known is .Some(k) { fibre(mut c, row, at, glows[k].steps[flush][row], inks) } else { fibre(mut c, row, at, lit(row, size, 0), inks) }
+                } }
+            } }
+        } }
+    }
+}
+
+/// Row `row` of its dots, lit by `tones`, on a dark ground that hides what runs behind.
+priv fn fibre(mut c: ui.canvas.Ctx, row: u64, y: f32, tones: Vec<f32>, p: Look) {
+    let cols = tones.len()
+    let shift = if row % 2 == 0 { 0.25 } else { 0.75 }
+    let from: Option<u64> = .None
+    for i in 0..cols + 1 {
+        let solid = i < cols && tones[i] > -5.0
+        if solid && from is .None { from = .Some(i) }
+        if !solid { if from is .Some(a) {
+            slab(mut c, (a.to_f32() + shift - 0.5) * FIBRE, (i.to_f32() + shift - 0.5) * FIBRE, y - FIBRE * 0.5, y + FIBRE * 0.5, p.stain)
+            from = .None
+        } }
+    }
+    let dots = Row { y, pitch: FIBRE }
+    for i in 0..cols {
+        let tone = tones[i]
+        if tone < -5.0 { continue }
+        let ink = if tone > 1.02 { p.shine } else if tone > 0.9 { p.rose } else if tone > 0.68 { p.coral } else if tone < 0.4 { p.deep } else { p.accent }
+        dots.dot(mut c, (i.to_f32() + shift) * FIBRE, FIBRE * 0.48 * std.f32.sqrt(std.num.clamp(tone + 0.15, 0.12, 1.0)), ink)
+    }
+    dots.end(mut c)
+}

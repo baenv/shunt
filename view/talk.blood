@@ -1,0 +1,465 @@
+/// Settling things with Claude: the box at the foot of both pages, what was asked, and the buttons that come back.
+/// The shape is marrow's (MIT). Here Claude only suggests, and a press does it.
+namespace shunt.view
+
+/// What a button in the talk does. `tree` is the path of a worktree.
+@derive(Eq) pub enum Deed {
+    Merge(str), Resolve(str), Remove(str)
+    /// Opens a repo, or a worktree of the one that is open.
+    Open(str)
+    /// Commits files in the main checkout, all that aren't committed when there are none. With `next`, goes on to resolve that worktree.
+    SaveMain { files: Vec<str>, words: str, next: str }
+    /// Commits the `count` files that aren't committed in a worktree.
+    SaveTree { tree: str, count: u64, words: str }
+    Terminal(str)
+    /// Answers a question Claude asked.
+    Say(str)
+    /// Puts words on the clipboard.
+    Copy(str)
+    /// Asks the same once more, after it failed.
+    Again
+}
+
+/// What the app has to tell about a request.
+@derive(Eq) pub enum Said {
+    Start
+    Step(str)
+    /// Claude's words. Lines such as `[[merge NAME]]` become buttons.
+    Text(str)
+    Offer { label: str, deed: Deed }
+    /// The worktree went from one commit to another, which can be undone.
+    Landed { from: str, to: str }
+    Undone
+    /// The commit in the main checkout is there.
+    Saved
+    End { ok: bool, words: str }
+}
+
+@derive(Copy, Eq) enum Stage { Waiting, Working, Done, Failed, Stopped }
+
+struct Offer { label: str, deed: Deed }
+
+/// One request.
+struct Job {
+    id: u64
+    words: str
+    /// What Claude was asked, when that isn't `words`.
+    prompt: str = ""
+    repo: str
+    /// The worktree it's about, or nothing.
+    tree: str
+    /// It settles a conflict in `tree`, so nothing else is done there meanwhile.
+    mends: bool = false
+    stage: Stage = .Waiting
+    step: str = "waiting"
+    steps: u64 = 0
+    /// How far its vein has filled, and for how many frames it has been going.
+    flow: f32 = 0.0
+    tick: u64 = 0
+    began: u64 = 0
+    answer: str = ""
+    offers: Vec<Offer> = []
+    /// One of the offers was taken.
+    used: bool = false
+    /// Go on to resolve this worktree when it's done.
+    next: str = ""
+    landed: Option<(str, str)> = .None
+}
+
+const BOX: f32 = 52.0
+/// A request at work: the vein, and under it what Claude does and "stop".
+const AT_WORK: f32 = VEIN + 44.0
+/// Both pages need this much.
+const LEAST: f32 = 468.0
+
+fn Job.busy(j: Job) -> bool { j.stage is .Waiting | .Working }
+
+/// How far along it is, 0 to 1. Claude doesn't say how many steps it will take, so each one adds less.
+priv fn Job.reached(j: Job) -> f32 { if j.stage is .Waiting { 0.02 } else { 0.06 + 0.86 * (1.0 - std.f32.exp(0.0 - j.steps.to_f32() / 7.0)) } }
+
+/// `n` frames of the requests at work. False when there are none.
+fn State.pump(mut s: State, n: u64) -> bool {
+    let any = false
+    for i in 0..s.jobs.len() {
+        if !s.jobs[i].busy() { continue }
+        any = true
+        s.jobs[i].tick += n
+        s.jobs[i].flow += (s.jobs[i].reached() - s.jobs[i].flow) * std.num.min(0.05 * n.to_f32(), 1.0)
+    }
+    any
+}
+
+/// Whether a question is open. It stands alone in a low window.
+fn State.asks(s: State) -> bool { s.ask is .Lose { .. } | .Plain | .Sweep { .. } }
+
+/// Below this height the answers lie over the foot of the page, which has no room to give.
+const LOW: f32 = 700.0
+
+/// How high the answers stand over the box: what they need, as long as the page keeps enough.
+priv fn State.sheet_high(s: State, w: f32, h: f32) -> f32 {
+    if !s.talking || s.jobs.is_empty() { return 0.0 }
+    // In a low window the name of what is open still shows.
+    let most = if h < LOW { h - BOX - 130.0 } else { std.num.min(h - BOX - LEAST, 360.0) }
+    // Not lower than this, so that the page doesn't jump when a short answer follows its question.
+    std.num.max(std.num.min(s.sheet_need(w), most), std.num.min(150.0, most))
+}
+
+/// How high all the answers are.
+priv fn State.sheet_need(s: State, w: f32) -> f32 { let high: f32 = 12.0; for j in s.jobs { high += j.high(w - 70.0) }; high }
+
+/// Whether the latest answer has the button to press next. The one in the panel steps back then.
+fn State.leads(s: State) -> bool {
+    if !s.talking || s.jobs.is_empty() { return false }
+    let j: view Job = s.jobs[s.jobs.len() - 1]
+    !j.busy() && !j.used && j.main() is .Some(_)
+}
+
+/// The button that goes on from here, if one does. Answers to a question are all alike.
+priv fn Job.main(j: Job) -> Option<u64> {
+    if j.offers.is_empty() || !(j.offers[0].deed is .Merge(_) | .Resolve(_) | .SaveMain { .. } | .SaveTree { .. }) { return .None }
+    .Some(0)
+}
+
+/// What is left of the window for a page.
+fn State.page_high(s: State, w: f32, h: f32) -> f32 {
+    if h < 620.0 && s.asks() { return h }
+    if h < LOW { return h - BOX }
+    h - BOX - s.sheet_high(w, h)
+}
+
+/// How much of the page can be seen in a window `h` high. In a low one the answers lie over its foot.
+fn State.seen(s: State, w: f32, h: f32) -> f32 { h - BOX - s.sheet_high(w, h) }
+
+/// The lines of the request and of its answer, in a sheet `w` wide.
+priv fn Job.asked(j: Job, w: f32) -> Vec<str> { wrap(j.words, std.num.max(room(w - 90.0, 13.0), 12)) }
+priv fn Job.told(j: Job, w: f32) -> Vec<str> {
+    let size = std.num.max(room(std.num.min(w, 860.0), 13.0), 12)
+    let out: Vec<str> = []
+    for l in j.answer.lines() { out.append_move(wrap(l, size)) }
+    out
+}
+
+/// The buttons in rows that fit, each from one offer up to another.
+priv fn Job.rows(j: Job, w: f32) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if j.busy() || j.used { return out }
+    let at: u64 = 0
+    while at < j.offers.len() {
+        let (to, used): (u64, f32) = (at, 0.0)
+        while to < j.offers.len() && (to == at || used + button_wide(j.offers[to].label, "") <= w) { used += button_wide(j.offers[to].label, "") + 10.0; to += 1 }
+        out.push((at, to))
+        at = to
+    }
+    out
+}
+
+/// As high as `one_job` draws it.
+priv fn Job.high(j: Job, w: f32) -> f32 {
+    (j.asked(w).len() + j.told(w).len()).to_f32() * 20.0 + (if j.busy() { AT_WORK } else { 0.0 }) + j.rows(w).len().to_f32() * (TALL + 10.0) + (if j.landed is .Some(_) && !j.busy() { TALL + 10.0 } else { 0.0 }) + 14.0
+}
+
+/// The words of an answer, and the commands in it: `[[merge fix/login]]` is `("merge", "fix/login")`.
+pub fn commands(text: str) -> (str, Vec<(str, str)>) {
+    let (words, found): (str, Vec<(str, str)>) = ("", [])
+    for line in text.lines() {
+        let t = std.text.trim(std.text.replace(line, "`", ""))
+        if t.starts_with("[[") && t.ends_with("]]") && t.len() > 4 {
+            for piece in std.text.split(t[2..t.len() - 2].clone(), "]]") {
+                let c = std.text.trim(std.text.replace(piece, "[[", ""))
+                let gap = std.text.find(c, " ") ?? c.len()
+                found.push((c[0..gap].clone(), std.text.trim(c[gap..c.len()].clone())))
+            }
+            continue
+        }
+        if !words.is_empty() { words.push("\n") }
+        words.push(std.text.replace(std.text.replace(line, "**", ""), "\t", "  "))
+    }
+    (std.text.trim(words), found)
+}
+
+/// The worktree of `repo` that Claude means by `name`.
+priv fn State.tree_called(s: State, repo: str, name: str) -> Option<Tree> {
+    let i = s.index(repo) ?? return .None
+    for t in s.hearts[i].trees { if t.name() == name || t.path == name { return .Some(t.clone()) } }
+    .None
+}
+
+/// The buttons a command stands for. Nothing for one that makes no sense here.
+priv fn State.offer(s: State, repo: str, verb: str, rest: str) -> Vec<Offer> {
+    let parts = [std.text.trim(x) for x in std.text.split(rest, "|") if !std.text.trim(x).is_empty()]
+    if parts.is_empty() { return [] }
+    let what = parts[0].clone()
+    if verb == "ask" { return [Offer { label: p.clone(), deed: .Say(p.clone()) } for p in parts[1..parts.len()]] }
+    if verb == "open" { if s.hearts.find_index({ h => h.path == what || h.name == what }) is .Some(i) { return [Offer { label: "open $what", deed: .Open(s.hearts[i].path.clone()) }] } }
+    if repo.is_empty() { return [] }
+    let into = s.hearts[s.index(repo) ?? return []].into.clone()
+    if verb == "commit" && what == into && parts.len() > 1 {
+        let files = parts[2..parts.len()].to_vec()
+        return [Offer { label: if files.is_empty() { "commit all of $into's changes" } else { "commit ${count(files.len(), "file", "files")} in $into" }, deed: .SaveMain { files, words: parts[1].clone(), next: "" } }]
+    }
+    let t = s.tree_called(repo, what) ?? return []
+    let name = clip_mid(t.name(), 30)
+    if verb == "open" { return [Offer { label: "open $name", deed: .Open(t.path.clone()) }] }
+    if verb == "merge" { return [Offer { label: "merge $name into $into", deed: .Merge(t.path.clone()) }] }
+    if verb == "resolve" { return [Offer { label: "resolve $name", deed: .Resolve(t.path.clone()) }] }
+    if verb == "remove" { return [Offer { label: "remove $name", deed: .Remove(t.path.clone()) }] }
+    if verb == "commit" && parts.len() > 1 && t.dirty > 0 { return [Offer { label: "commit ${count(t.dirty, "file", "files")} in $name", deed: .SaveTree { tree: t.path.clone(), count: t.dirty, words: parts[1].clone() } }] }
+    []
+}
+
+/// Everything Claude has to know about the window to answer.
+priv fn State.brief(s: State, words: str) -> str {
+    let out = ""
+    if s.page() is .Some(i) {
+        let h: view Heart = s.hearts[i]
+        out.push("The repo that is open: ${h.name}, at ${h.path}. Its main checkout has the branch ${h.into}.\n")
+        out.push("Its worktrees, as name | path | uncommitted files | commits only there | ignored files only there | ahead of ${h.into} | behind it | whether shunt would remove it | last commit:\n")
+        for t in h.trees { out.push("${t.name()} | ${t.path} | ${t.dirty} | ${t.alone} | ${t.only} | ${t.ahead} | ${t.behind} | ${if t.can_go() { "yes" } else { "no" }} | ${t.subject}\n") }
+        if s.open() is .Some(k) { out.push("The worktree that is open now: ${h.trees[k].name()}\n") }
+        if !s.no.is_empty() { out.push("What was just refused there: ${std.text.join(s.no, " ")}\n") }
+    } else {
+        out.push("The first page is open, with every repo. As name | path | worktrees | those that hold work | those that can go:\n")
+        for h in s.hearts { if !h.trees.is_empty() { out.push("${h.name} | ${h.path} | ${h.trees.len()} | ${h.held()} | ${h.going()}\n") } }
+    }
+    let here = s.repo.clone() ?? ""
+    let past = [j.clone() for j in s.jobs if j.repo == here && !j.busy()]
+    let from = if past.len() > 4 { past.len() - 4 } else { 0 }
+    for i in from..past.len() { out.push("${if i == from { "\nEarlier:\n" } else { "" }}person: ${past[i].words}\nyou: ${past[i].answer}\n") }
+    out.push("\nThe request:\n$words")
+    out
+}
+
+/// Where Claude Code comes from.
+pub const SITE: str = "claude.com/claude-code"
+
+/// Starts a request that shows `words`.
+priv fn State.job(mut s: State, repo: str, tree: str, words: str) -> u64 {
+    // It begins with the time, so that no two runs of the app use the same one.
+    let id = std.num.max(s.wall * 1000, s.last_id + 1)
+    s.last_id = id
+    s.jobs.push(Job { id, words: words.clone(), repo: repo.clone(), tree: tree.clone() })
+    if s.jobs.len() > 30 { if s.jobs.find_index({ j => !j.busy() }) is .Some(k) { let old = s.jobs[k].id; s.jobs.retain { j => j.id != old } } }
+    s.talking = true
+    id
+}
+
+fn State.send(mut s: State, words: str, prompt: str) {
+    let (repo, tree) = (s.repo.clone() ?? "", s.chosen.clone() ?? "")
+    let brief = s.brief(prompt)
+    let id = s.job(repo, tree, words)
+    let k = s.jobs.len() - 1
+    s.jobs[k].prompt = prompt.clone()
+    s.out.push(.Ask { id, repo, tree, prompt: brief })
+}
+
+/// Has what keeps `tree` from being merged found out and settled.
+fn State.mend(mut s: State, repo: str, tree: str, hint: str) {
+    if !s.work(tree).is_empty() { return }
+    let name = if s.tree_called(repo, tree) is .Some(t) { t.name() } else { leaf(tree) }
+    // Why it was refused stays in the panel until nothing is in the way any more.
+    let id = s.job(repo, tree, "resolve $name")
+    let k = s.jobs.len() - 1
+    s.jobs[k].mends = true
+    s.busy.push(Busy { repo: repo.clone(), tree: tree.clone(), word: "resolving" })
+    s.out.push(.Mend { id, repo: repo.clone(), tree: tree.clone(), hint: hint.clone() })
+}
+
+fn State.halt(mut s: State, id: u64) {
+    let j = s.jobs.find_index({ j => j.id == id }) ?? return
+    if !s.jobs[j].busy() { return }
+    // The worktree is free once the app says that it let go.
+    s.jobs[j].step = "stopping"
+    s.out.push(.Halt(id))
+}
+
+/// Does what a button in the talk says. Returns the message it stands for, if a press elsewhere does the same.
+fn State.take(mut s: State, id: u64, k: u64) -> Option<Msg> {
+    let j = s.jobs.find_index({ j => j.id == id }) ?? return .None
+    if k >= s.jobs[j].offers.len() || s.jobs[j].used { return .None }
+    let (label, deed, repo) = (s.jobs[j].offers[k].label.clone(), s.jobs[j].offers[k].deed.clone(), s.jobs[j].repo.clone())
+    // These are about the page of their repo, so that one comes first.
+    if deed is .Merge(_) | .Remove(_) | .Say(_) | .Again { if s.repo != .Some(repo.clone()) && s.index(repo) is .Some(_) { return .Some(.Into(repo)) } }
+    // Opening or copying something leaves the other buttons as they are.
+    if !(deed is .Open(_) | .Terminal(_) | .Copy(_)) { s.jobs[j].used = true }
+    // What these do shows on the page, which gets its room back.
+    if deed is .Open(_) | .Merge(_) | .Remove(_) { s.talking = false }
+    match deed {
+        .Open(path) => { if s.index(path) is .Some(_) { return .Some(.Into(path.clone())) }; if s.repo == .Some(repo) { s.choose(path) } }
+        .Terminal(path) => s.out.push(.Terminal(path.clone()))
+        .Copy(words) => s.out.push(.Copy(words.clone()))
+        .Again => { if s.jobs[j].mends { s.mend(repo, s.jobs[j].tree.clone(), "") } else { s.send(s.jobs[j].words.clone(), s.jobs[j].prompt.clone()) } }
+        .Resolve(tree) => s.mend(repo, tree, "")
+        .Merge(tree) => { if s.repo == .Some(repo) && s.choose(tree) { return .Some(.Merge) }; s.jobs[j].used = false }
+        .Remove(tree) => { if s.repo == .Some(repo) && s.choose(tree) { return .Some(.Remove) }; s.jobs[j].used = false }
+        .SaveMain { files, words, next } => {
+            let id = s.job(repo, "", label)
+            let last = s.jobs.len() - 1
+            s.jobs[last].next = next.clone()
+            s.out.push(.SaveMain { id, repo, files: files.clone(), words: words.clone() })
+        }
+        .SaveTree { tree, count, words } => { let on = s.jobs[j].mends; let id = s.job(repo, tree, label); if on { let last = s.jobs.len() - 1; s.jobs[last].next = tree.clone() }; s.out.push(.SaveTree { id, repo, tree: tree.clone(), count, words: words.clone() }) }
+        .Say(words) => { if s.jobs[j].mends { s.mend(repo, s.jobs[j].tree.clone(), "You tried this before and asked: ${s.jobs[j].answer}\nThe person answered: $words") } else { s.send(words, words) } }
+    }
+    .None
+}
+
+/// Opens the panel of `tree`, if it's there and nothing is being done with it.
+priv fn State.choose(mut s: State, tree: str) -> bool {
+    let i = s.page() ?? return false
+    if s.hearts[i].trees.find_index({ t => t.path == tree }) is .None { return false }
+    s.leave()
+    s.naming = .None
+    s.chosen = .Some(tree.clone())
+    s.work(tree).is_empty()
+}
+
+/// Takes in what the app has to tell about request `id`.
+fn State.told(mut s: State, id: u64, said: Said) {
+    let j = s.jobs.find_index({ j => j.id == id }) ?? return
+    match said {
+        .Start => { s.jobs[j].stage = .Working; s.jobs[j].step = "thinking"; s.jobs[j].began = s.wall }
+        .Step(words) => { if s.jobs[j].step != "stopping" { s.jobs[j].step = words.clone() }; s.jobs[j].steps += 1 }
+        .Text(text) => {
+            let (words, found) = commands(text)
+            if !words.is_empty() { s.jobs[j].answer = if s.jobs[j].answer.is_empty() { words } else { "${s.jobs[j].answer}\n$words" } }
+            for c in found {
+                // A question goes with the words, its answers become the buttons.
+                if c.0 == "ask" { let q = std.text.trim(std.text.split(c.1, "|")[0].clone()); s.jobs[j].answer = if s.jobs[j].answer.is_empty() { q } else { "${s.jobs[j].answer}\n$q" } }
+                if c.0 == "commit" { let p = std.text.split(c.1, "|"); if p.len() > 1 { s.jobs[j].answer.push("\ncommit message: ${std.text.trim(p[1].clone())}"); if p.len() > 2 { s.jobs[j].answer.push("\nfiles: ${std.text.join([std.text.trim(x) for x in p[2..p.len()]], ", ")}") } } }
+                for o in s.offer(s.jobs[j].repo, c.0, c.1) { if s.jobs[j].offers.len() < 8 { s.jobs[j].offers.push(o.clone()) } }
+            }
+            s.jobs[j].answer = std.text.trim(s.jobs[j].answer)
+        }
+        .Offer { label, deed } => {
+            // Now it can be merged, so the refusal in the panel is over.
+            if s.jobs[j].mends && s.chosen == .Some(s.jobs[j].tree.clone()) && deed is .Merge(_) { s.no = []; s.fix = false }
+            s.jobs[j].offers.push(Offer { label: label.clone(), deed: deed.clone() })
+        }
+        .Landed { from, to } => { s.jobs[j].landed = .Some((from.clone(), to.clone())) }
+        .Undone => { s.jobs[j].landed = .None; s.jobs[j].used = true; s.jobs[j].answer.push("\nundone. the worktree is as it was before.") }
+        .Saved => {
+            let (repo, next) = (s.jobs[j].repo.clone(), s.jobs[j].next.clone())
+            s.jobs[j].stage = .Done
+            s.jobs[j].answer = "committed."
+            if !next.is_empty() { s.mend(repo, next, "") }
+        }
+        .End { ok, words } => {
+            let stopped = s.jobs[j].step == "stopping" && !ok
+            s.jobs[j].stage = if stopped { .Stopped } else if ok { .Done } else { .Failed }
+            if !ok { s.jobs[j].offers = [] }
+            if stopped { s.jobs[j].answer = "stopped. nothing was changed." }
+            else if !words.is_empty() { s.jobs[j].answer = if s.jobs[j].answer.is_empty() { words.clone() } else { "${s.jobs[j].answer}\n$words" } }
+            else if s.jobs[j].answer.is_empty() && s.jobs[j].offers.is_empty() { s.jobs[j].answer = if ok { "done." } else { "Claude stopped before it was done. nothing was changed." } }
+            s.jobs[j].step = ""
+            if s.jobs[j].stage is .Failed && (s.jobs[j].mends || !s.jobs[j].prompt.is_empty()) {
+                if words.contains(SITE) { s.jobs[j].offers.push(Offer { label: "copy the address", deed: .Copy("https://$SITE") }) }
+                s.jobs[j].offers.push(Offer { label: "ask again", deed: .Again })
+            }
+            if s.jobs[j].mends {
+                s.free(s.jobs[j].tree)
+                // Something is still in the way, so the panel offers to resolve it and no merge.
+                if ok && s.jobs[j].offers.find_index({ o => o.deed is .Merge(_) }) is .None && s.chosen == .Some(s.jobs[j].tree.clone()) { s.fix = true }
+            }
+        }
+    }
+}
+
+// Drawing.
+
+/// One line of the sheet, `h` high, with `body` over it.
+@inline
+priv fn strip(mut v: ui.View<Msg>, key: str, w: f32, h: f32, body: |mut ui.View<Msg>| -> ()) {
+    let g = v.open_stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) })
+    body(mut v)
+    v.end(move g)
+}
+
+/// The box to ask in, and over it what was asked, the latest first. `h` is the height of the window.
+fn talk(mut v: ui.View<Msg>, s: State, w: f32, h: f32, p: Look) {
+    if h < 620.0 && s.asks() || s.trip is .Some(_) { return }
+    let high = s.sheet_high(w, h)
+    let y = h - BOX - high
+    put(mut v, "talk", 0.0, y, w, high + BOX) { mut v =>
+        v.stack("all", ui.Box { h: .Fill }) { mut v =>
+            v.rect("ground", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.ground) }) })
+            block(mut v, "edge", 0.0, 0.0, w, 1.0, p.line, .None)
+            if high > 0.0 {
+                // What doesn't fit fades out over a line that says so.
+                let more = s.sheet_need(w) > high + 1.0
+                let sh = high - (if more { 27.0 } else { 1.0 })
+                put(mut v, "sheet", 28.0, 1.0, w - 56.0, sh) { mut v => v.scroll("said", ui.Box { h: .Fill }) { mut v =>
+                    strip(mut v, "top", w - 56.0, 12.0) { mut v => v.decorative() }
+                    for k in 0..s.jobs.len() { let j: view Job = s.jobs[s.jobs.len() - 1 - k]; v.col_ix(j.id, ui.Box { w: .Fixed(w - 56.0) }) { mut v => one_job(mut v, s, j, k == 0, w - 70.0, p) } }
+                } }
+                if more { sink(mut v, 28.0, sh - 17.0, w - 70.0, 18.0, p); say(mut v, "more", "scroll for the rest", 28.0, high - 4.0, 12.0, TEXT, p.faint) }
+            }
+            ask_box(mut v, s, w, high, p)
+        }
+        // Keeps the wheel over the answers from the page behind them. What `Pass` leaves scrolls the answers.
+        v.on_input { move _ => .Pass }
+    }
+}
+
+priv fn ask_box(mut v: ui.View<Msg>, s: State, w: f32, y: f32, p: Look) {
+    let fold = if s.jobs.is_empty() { "" } else if s.talking { "hide [esc]" } else { "last answer" }
+    let side = if fold.is_empty() { 0.0 } else { wide("last answer", 12.0, TEXT) + 18.0 }
+    let fw = w - 56.0 - side
+    let full = !s.draft.is_empty()
+    let about = if s.open() is .Some(_) { "about ${clip_mid(leaf(s.chosen.clone() ?? ""), 24)}" } else if s.page() is .Some(i) { "about ${clip_mid(s.hearts[i].name, 24)}" } else { "about your repos" }
+    put(mut v, "ask", 28.0, y + 9.0, fw, 34.0) { mut v =>
+        let st = v.style(ui.Style {
+            font: text_font(s.draft, 13.0), color: .Some(if full { p.text } else { p.faint }), caret_ink: .Some(p.red), corners: .Sharp
+            pad: ui.Insets { left: 34.0, right: 10.0, top: 7.0, bottom: 7.0 }, bg: .Some(p.paper), border_w: 1.0
+            border: .Some(if full { p.red } else { p.edge }), hover_border: .Some(p.dim), pressed_border: .Some(p.red)
+        })
+        v.field("q", "ask Claude $about", s.draft, ui.FieldSpec { w: .Fixed(fw), h: .Fixed(34.0), style: st }) { move t => .Draft(move t) }
+        v.on_key(.Enter, ui.Mods {}, .Send)
+        v.on_input { move e => match e.kind { .Focus => .Send(.Typing(true)), .Blur => .Send(.Typing(false)), _ => .Pass } }
+        drop(mut v, "i", 17.0, 18.0, Drop { lit: full || s.jobs.any({ j => j.busy() }), dots: 5.0, pitch: 1.3 }, p)
+        if !full && !s.typing { say_to(mut v, "hot", "cmd K", fw - 12.0, 22.0, 12.0, TEXT, p.faint) }
+    }
+    if !fold.is_empty() { link(mut v, "fold", fold, w - 28.0 - wide(fold, 12.0, TEXT), y + 31.0, 12.0, p.dim, .Talk, p) }
+}
+
+/// How a request stands: `thinking, step 3, 41 s`.
+priv fn State.pace(s: State, j: Job) -> str {
+    let out = j.step.clone()
+    if j.stage is .Working {
+        if j.steps > 0 { out.push(", step ${j.steps}") }
+        if j.began > 0 && s.wall > j.began { let t = s.wall - j.began; out.push(if t < 60 { ", $t s" } else { ", ${t / 60} min ${t % 60} s" }) }
+    }
+    out
+}
+
+/// The name of the worktree `j` is about.
+priv fn State.called(s: State, j: Job) -> str { if s.tree_called(j.repo, j.tree) is .Some(t) { t.name() } else { leaf(j.tree) } }
+
+priv fn one_job(mut v: ui.View<Msg>, s: State, j: Job, newest: bool, w: f32, p: Look) {
+    let lines = j.asked(w)
+    for k in 0..lines.len() { strip(mut v, "w$k", w, 20.0) { mut v => say(mut v, "t", lines[k], 0.0, 15.0, 13.0, BOLD, if newest { p.text } else { p.dim }) } }
+    if j.busy() {
+        strip(mut v, "busy", w, AT_WORK) { mut v =>
+            vein(mut v, "vein", 0.0, 2.0, std.num.min(w, 860.0), if s.still { j.reached() } else { j.flow }, j.tick, s.still, p)
+            let wide_stop = button_wide("stop", "")
+            let x = if j.step == "stopping" { 0.0 } else { wide_stop + 14.0 }
+            say(mut v, "s", clip_mid(s.pace(j), room(w - wide_stop - 20.0, 13.0)), x, VEIN + 27.0, 13.0, TEXT, p.red)
+            if j.step != "stopping" { let _ = button(mut v, "stop", "stop", 0.0, VEIN + 6.0, .Plain, "", .Stop(j.id), p) }
+        }
+    }
+    let k: u64 = 0
+    for q in j.told(w) {
+        strip(mut v, "a$k", w, 20.0) { mut v => say(mut v, "t", q, 0.0, 15.0, 13.0, TEXT, if j.stage is .Failed { p.amber } else if newest { p.body } else { p.dim }) }
+        k += 1
+    }
+    for r in j.rows(w) {
+        strip(mut v, "o${r.0}", w, TALL + 10.0) { mut v =>
+            let x: f32 = 0.0
+            for i in r.0..r.1 {
+                let main = newest && j.main() == .Some(i)
+                x += button(mut v, "o$i", clip(j.offers[i].label, room(w - 24.0, 13.0)), x, 8.0, if main { .Main } else { .Plain }, "", .Take(j.id, i), p) + 10.0
+            }
+        }
+    }
+    if j.landed is .Some(_) { if !j.busy() { strip(mut v, "undo", w, TALL + 10.0) { mut v => let _ = button(mut v, "u", "undo, put ${clip_mid(s.called(j), 30)} back", 0.0, 8.0, .Plain, "", .Unland(j.id), p) } } }
+    strip(mut v, "end", w, 14.0) { mut v => v.decorative() }
+}

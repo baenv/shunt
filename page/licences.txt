@@ -1,0 +1,3 @@
+shunt, MIT.
+The browser host in page/ui and the look of the ink come from Blood, MIT. The heart and the vessels come from marrow, MIT.
+Type: OpenMono, and Anton with torn edges. Both SIL Open Font License 1.1.

@@ -1,0 +1,285 @@
+/// The page of one repo: its heart, and a vessel and a drop for each worktree.
+namespace shunt.view
+
+const PANEL: f32 = 404.0
+
+/// Where things are on the page. `side` is whether a panel is open, `solo` that it takes the whole page.
+@derive(Copy) struct Sheet { w: f32, h: f32, narrow: bool, side: bool, solo: bool, pw: f32, hs: f32, hx: f32, hy: f32, list: f32, right: f32, rh: f32, fit: u64, first: u64, rows: u64, top: f32, slot: f32, gap: f32 }
+
+fn sheet(s: State, i: u64, w: f32, h: f32) -> Sheet {
+    let narrow = w < 900.0
+    let side = s.open() is .Some(_) || s.ask is .Sweep { .. }
+    let solo = side && w < 1080.0
+    let pw = if side { if solo { w } else { PANEL } } else { 0.0 }
+    let (hs, hx, hy): (f32, f32, f32) = if narrow { (58.0, 90.0, 300.0) } else { (100.0, 164.0, 400.0) }
+    if !narrow { hy = std.num.min(hy, h * 0.5 + 30.0) }
+    let naming: u64 = if s.naming is .Some(_) { 1 } else { 0 }
+    let rows = s.hearts[i].trees.len() + naming
+    let list: f32 = if narrow { 190.0 } else { 356.0 }
+    let right = w - pw - 28.0
+    // The name of a new fork has a hint below it, in one line or two.
+    let gap: f32 = if naming == 0 || !s.making.is_empty() { 0.0 } else if narrow { 36.0 } else { 20.0 }
+    // Rows keep at least 44 points. What doesn't fit scrolls, and the heart stays.
+    let tall = h - 160.0 - s.said_high(right - list) - gap
+    let of = std.num.max(rows, 1).to_f32()
+    let rh = ui.clamp01((tall / of - 44.0) / 28.0) * 28.0 + 44.0
+    let fit = std.num.min(rows, std.num.max((tall / rh).to_u64(), 1))
+    let top = if rows > fit { 160.0 } else { std.num.max(160.0, hy - (of * rh + gap) * 0.5) }
+    // Beside a line of what was said, a short list moves up.
+    top = std.num.max(160.0, std.num.min(top, 160.0 + tall - fit.to_f32() * rh))
+    Sheet { w, h, narrow, side, solo, pw, hs, hx, hy, list, right, rh, fit, first: std.num.min(s.first, rows - fit), rows, top, slot: std.num.min(hs * 0.92 / std.num.max(fit, 1).to_f32(), 15.0), gap }
+}
+
+/// The lines about the last deed that fit `w`.
+priv fn State.said_lines(s: State, w: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.said is .Some(q) { for l in q.lines { for part in wrap(l, std.num.max(room(w - 170.0, 13.0), 12)) { out.push(part.clone()) } } }
+    out
+}
+
+priv fn State.said_high(s: State, w: f32) -> f32 {
+    let n = std.num.min(s.said_lines(w).len(), 6)
+    if n == 0 { 24.0 } else { 58.0 + n.to_f32() * 20.0 }
+}
+
+/// The page, `grown` of its vessels there. On the way in or out the heart is drawn elsewhere.
+fn repo(mut v: ui.View<Msg>, s: State, i: u64, w: f32, h: f32, grown: f32, p: Look) {
+    let r: view Heart = s.hearts[i]
+    let g = sheet(s, i, w, h)
+    if g.solo { panel(mut v, s, r, g, p); return }
+    stain(mut v, if g.narrow { 300.0 } else { 420.0 }, if g.narrow { 200.0 } else { 330.0 }, if s.still { 0 } else { s.beat }, p)
+    top(mut v, s, r, g, p)
+    if r.stand is .Broken(why) { broken(mut v, s, why, g, p); return }
+    if g.rows == 0 {
+        let x = g.list + 40.0
+        if r.stand is .Waiting { say(mut v, "none1", "reading.", x, g.hy - 24.0, 15.0, TEXT, p.text) } else {
+            say(mut v, "none1", "no worktrees here.", x, g.hy - 24.0, 15.0, TEXT, p.text)
+            say(mut v, "none2", clip("a new fork starts with what ${r.into} has built.", room(g.right - x, 13.0)), x, g.hy, 13.0, TEXT, p.dim)
+            let _ = button(mut v, "nonego", "new fork", x, g.hy + 18.0, .Main, "n", .Name, p)
+        }
+    }
+    let naming: u64 = if s.naming is .Some(_) { 1 } else { 0 }
+    // Vessels first: the rows lie over them.
+    for k in 0..g.fit {
+        let row = k + g.first
+        if row < naming { line_to(mut v, s, .None, k, g, grown, p) } else { line_to(mut v, s, .Some(r.trees[row - naming].clone()), k, g, grown, p) }
+    }
+    for k in 0..g.fit {
+        let row = k + g.first
+        if row < naming { name_row(mut v, s, r, k, g, p) } else { tree_row(mut v, s, r, r.trees[row - naming], k, g, grown, p) }
+    }
+    let below = g.rows - g.fit - g.first
+    if g.rows > g.fit {
+        let y = g.top + g.fit.to_f32() * g.rh + g.gap
+        let hold: u64 = 0
+        for k in g.first + g.fit..g.rows { if r.trees[k - naming].holds() { hold += 1 } }
+        let words = if below == 0 { "${g.first} more above" } else { "$below more below${if hold == 0 { "" } else { ", ${count(hold, "of them holds work", "of them hold work")}" }}" }
+        if y + 18.0 < h { say(mut v, "more", words, g.list + 72.0, std.num.min(y + 14.0, h - 8.0), 12.0, TEXT, p.dim) }
+    }
+    if s.trip is .None { organ(mut v, "organ", g.hx, g.hy, g.hs, if r.held() > 0 { s.knock(0) } else { 0.0 }, r.held() == 0, s.glows, p) }
+    say_mid(mut v, "into", clip_mid(r.into, room(g.hx * 2.0 - 20.0, 13.0)), g.hx, g.hy + g.hs + 24.0, 13.0, TEXT, p.red)
+    if !g.narrow { say_mid(mut v, "path", clip_mid(s.tilde(r.path), room(300.0, 12.0)), g.hx, g.hy + g.hs + 44.0, 12.0, TEXT, p.faint) }
+    said(mut v, s, g, p)
+    if g.side { panel(mut v, s, r, g, p) }
+}
+
+/// The way back, the name, what it holds, and what can be done with all of it.
+priv fn top(mut v: ui.View<Msg>, s: State, r: Heart, g: Sheet, p: Look) {
+    link(mut v, "back", "‹ vault", 28.0, 46.0, 13.0, p.body, .Close, p)
+    let calm = !g.side && s.naming is .None
+    if calm { say(mut v, "esc", "[esc]", 92.0, 46.0, 13.0, TEXT, p.faint) }
+    let size: f32 = if g.narrow { 38.0 } else { 54.0 }
+    let name = caps(r.name)
+    // The torn face has capitals, figures and few signs. Other names go in the narrow one.
+    let torn = torn_has(name)
+    let face = if torn { MARK } else { COND }
+    while cells(name) > 3 && wide(name, size, face) > g.w - g.pw - 60.0 { name = clip(name, cells(name) - 1) }
+    if !torn_has(name) { face = COND }
+    say(mut v, "title", name, 28.0, 108.0, size, face, p.accent)
+    let (held, going) = (r.held(), r.going())
+    let x: f32 = 28.0
+    if !r.broken() && !(r.stand is .Waiting && r.trees.is_empty()) {
+        let one = if r.trees.is_empty() { "no worktrees" } else { "${count(r.trees.len(), "worktree", "worktrees")}${if held + going > 0 { ", " } else { "" }}" }
+        say(mut v, "n1", one, x, 138.0, 13.0, TEXT, p.text)
+        x += wide(one, 13.0, TEXT)
+        if held > 0 {
+            say(mut v, "n2", "$held ", x, 138.0, 13.0, TEXT, p.text)
+            x += wide("$held ", 13.0, TEXT)
+            let words = if held == 1 { "holds work" } else { "hold work" }
+            stamp(mut v, "n3", words, x, 123.0, p.stamp, p)
+            x += stamp_wide(words)
+        }
+        let kept = r.trees.len() - held - going
+        let rest = if going > 0 { "$going can go" } else { "" }
+        if kept > 0 && (held > 0 || going > 0) { rest = "${if rest.is_empty() { "" } else { "$rest, " }}${count(kept, "is kept", "are kept")}" }
+        if !rest.is_empty() { say(mut v, "n4", "${if held > 0 { ", " } else { "" }}$rest", x, 138.0, 13.0, TEXT, p.text) }
+    }
+    if s.naming is .Some(_) || r.stand is .Broken(_) | .Waiting { return }
+    let nw = button_wide("new fork", "n")
+    let _ = button(mut v, "new", "new fork", g.right - nw, 24.0, .Main, "n", .Name, p)
+    if going > 0 && !(s.ask is .Sweep { .. }) {
+        let words = if g.narrow || g.side { "remove $going that can go" } else if going == 1 { "remove the one that can go" } else { "remove the $going that can go" }
+        let _ = button(mut v, "sweep", words, g.right - nw - 10.0 - button_wide(words, ""), 24.0, .Plain, "", .Sweep, p)
+    }
+}
+
+priv fn torn_has(name: str) -> bool {
+    for i in 0..name.len() { let b = name.byte(i); if !(b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '.' || b == ' ' || b == '\'') { return false } }
+    true
+}
+
+priv fn broken(mut v: ui.View<Msg>, s: State, why: str, g: Sheet, p: Look) {
+    let x: f32 = if g.narrow { 200.0 } else { 390.0 }
+    if s.trip is .None { organ(mut v, "organ", g.hx, g.hy, g.hs, 0.0, true, s.glows, p) }
+    say(mut v, "bad", "this repo can't be read. git says:", x, g.hy - 40.0, 15.0, BOLD, p.text)
+    let y = para(mut v, "bads", clip(why, 600), x, g.hy - 14.0, g.w - x - 40.0, 13.0, TEXT, p.amber) + 6.0
+    let w = button(mut v, "again", "look again", x, y, .Plain, "r", .Look, p)
+    let _ = button(mut v, "term", "Terminal", x + w + 8.0, y, .Plain, "", .Terminal, p)
+}
+
+/// How thick the vessel to `t` is, and how big its drop.
+priv fn girth(n: u64, g: Sheet) -> (f32, f32) {
+    let l = std.f32.ln(1.0 + n.to_f32())
+    let most: f32 = if g.rh < 56.0 { 7.0 } else { 10.0 }
+    (std.num.min(std.num.min(1.6 + 0.8 * l, 4.4), std.num.max(g.slot * 0.5, 1.6)), if n == 0 { 5.5 } else { std.num.min(std.f32.floor(5.5 + 2.16 * l), most) })
+}
+
+fn Sheet.y(g: Sheet, k: u64) -> f32 { g.top + (k.to_f32() + 0.5) * g.rh + (if k + g.first > 0 { g.gap } else { 0.0 }) }
+
+priv fn Sheet.run(g: Sheet, k: u64, dots: f32) -> Run {
+    let y = g.y(k)
+    Run { x0: g.hx + g.hs * 0.3, y0: g.hy + (k.to_f32() + 0.5 - g.fit.to_f32() * 0.5) * g.slot, x1: g.list + 32.0 - dots * 1.68, y1: y + dots * 0.42, thin: 0.4 }
+}
+
+/// Frames a pulse takes to the drop, and between two of them.
+const JOURNEY: u64 = 132
+const PAUSE: u64 = BEAT * 4
+
+priv fn line_to(mut v: ui.View<Msg>, s: State, t: Option<Tree>, k: u64, g: Sheet, grown: f32, p: Look) {
+    let (thick, dots) = girth(if t is .Some(q) { q.weight() } else { 0 }, g)
+    let r = g.run(k, dots)
+    let wet = if t is .Some(q) { q.holds() } else { false }
+    let on = if t is .Some(q) { s.chosen == .Some(q.path.clone()) } else { false }
+    let part = grown
+    if t is .Some(q) { if s.sprout is .Some(f) { if f.0 == q.path { part = ease(f.1.to_f32() / SPROUT.to_f32()) } } }
+    vessel(mut v, "v$k", r, thick, if !wet { .Dry } else if on { .Lit } else { .Fresh }, part, p)
+    if wet && part >= 1.0 && !s.still && s.trip is .None {
+        let at = (s.beat + k * 17) % PAUSE
+        if at < JOURNEY { pulse(mut v, "u$k", r, thick, at.to_f32() / JOURNEY.to_f32(), p) }
+    }
+}
+
+priv fn State.struck(s: State, k: u64) -> f32 {
+    let at = (s.beat + k * 17) % PAUSE
+    if s.still || at < JOURNEY || at > JOURNEY + 24 { 0.0 } else { 1.0 - (at - JOURNEY).to_f32() / 24.0 }
+}
+
+/// The row a new fork is named in.
+priv fn name_row(mut v: ui.View<Msg>, s: State, r: Heart, k: u64, g: Sheet, p: Look) {
+    let (x, y) = (g.list + 32.0, g.y(k))
+    drop(mut v, "dn", x, y, Drop { lit: false, dots: 5.5 }, p)
+    if !s.making.is_empty() {
+        say(mut v, "mk1", clip_mid(s.making, room(g.right - x - 130.0, 15.0)), x + 40.0, y - 3.0, 15.0, TEXT, p.body)
+        say(mut v, "mk2", clip(if g.narrow { "copying what git ignores" } else { "copying what git ignores, such as node_modules and target" }, room(g.right - x - 110.0, 12.0)), x + 40.0, y + 17.0, 12.0, TEXT, p.dim)
+        say_to(mut v, "mk3", "making", g.right - 12.0, y + 5.0, 13.0, TEXT, p.red)
+        return
+    }
+    let typed = s.naming.clone() ?? ""
+    let bw = button_wide("make it", "")
+    let fw = std.num.min(300.0, g.right - x - 42.0 - bw - 60.0)
+    put(mut v, "name", x + 32.0, y - 18.0, fw, 36.0) { mut v =>
+        let st = v.style(ui.Style { font: ui.Font.sized(14.0, TEXT), color: .Some(if typed.is_empty() { p.faint } else { p.text }), caret_ink: .Some(p.red), corners: .Sharp, pad: ui.Insets { left: 12.0, right: 10.0, top: 7.0, bottom: 7.0 }, bg: .Some(p.paper), border_w: 1.0, border: .Some(p.red), hover_border: .Some(p.red), pressed_border: .Some(p.red) })
+        v.field("q", "branch name", typed, ui.FieldSpec { w: .Fixed(fw), h: .Fixed(36.0), style: st }) { move t => .Naming(move t) }
+        v.on_key(.Enter, ui.Mods {}, .Make)
+    }
+    let _ = button(mut v, "make", "make it", x + 42.0 + fw, y - 17.0, .Main, "", .Make, p)
+    link(mut v, "nameesc", "[esc]", x + 52.0 + fw + bw, y + 5.0, 12.0, p.faint, .Close, p)
+    let name = std.text.trim(typed)
+    let hint = if !s.wrong.is_empty() { s.wrong.clone() }
+        else if r.trees.find_index({ t => t.branch == name && !name.is_empty() }) is .Some(_) || name == r.into { "$name is open already." }
+        else if r.here.contains(name) { "opens the branch $name, which is there already." }
+        else if r.far.contains(name) { "opens the branch $name from the remote." }
+        else { "starts at ${r.into}, with the node_modules, target and .env it has now." }
+    let _ = para(mut v, "hint", hint, x + 32.0, y + 34.0, g.right - x - 32.0, 12.0, TEXT, if s.wrong.is_empty() { p.dim } else { p.amber })
+}
+
+/// What keeps a worktree that holds nothing, in two or three words.
+priv fn mark(t: Tree) -> str {
+    if t.dirty > 0 { "${t.dirty} uncommitted" } else if !t.busy.is_empty() { "in use" } else if t.holds() { "" } else if t.can_go() { "can go" } else if t.branch.is_empty() { "no branch" } else { match t.why { .New => "no commits yet", .Unmerged => "not in main", _ => if t.ours { "kept" } else { "not by shunt" } } }
+}
+
+/// A worktree: its name, what is only there, how far it is from main, its size.
+priv fn tree_row(mut v: ui.View<Msg>, s: State, r: Heart, t: Tree, k: u64, g: Sheet, grown: f32, p: Look) {
+    let (x, y) = (g.list + 32.0, g.y(k))
+    let on = s.chosen == .Some(t.path.clone())
+    let small = g.rh < 56.0
+    let slim = g.side || g.narrow
+    let work = s.work(t.path)
+    let note = if t.why is .Unmerged { "not in ${r.into}" } else { "" }
+    let sign = if note.is_empty() || t.holds() { mark(t) } else { clip_mid(note, 18) }
+    put(mut v, "t${t.path}", x + 26.0, y - g.rh * 0.5 + 2.0, g.right - x - 26.0, g.rh - 4.0) { mut v =>
+        hit(mut v, "${t.name()}, ${if t.holds() { "holds work" } else { sign }}", ui.Style { bg: .Some(if on { p.paper } else { ui.Color.clear() }), hover_bg: .Some(if on { p.paper } else { p.wash }), pressed_bg: .Some(p.paper), border_w: 1.0, border: .Some(if on { p.red } else { ui.Color.clear() }) }, .Pick(t.path.clone()))
+        v.on_input { move e => match e.kind { .Focus => .Send(.Near(t.path.clone())), .Wheel { dy, .. } => .Send(.Wheel(dy, (g.rows - g.fit).to_f32())), _ => .Pass } }
+    }
+    let (_, dots) = girth(t.weight(), g)
+    let here = if s.sprout is .Some(f) { f.0 != t.path || f.1 * 5 > SPROUT * 4 } else { true }
+    if here { drop(mut v, "d${t.path}", x, y, Drop { lit: t.holds(), dots, hit: if t.holds() && grown >= 1.0 && s.trip is .None { s.struck(k) } else { 0.0 } }, p) }
+    let tx = x + 40.0
+    let mw = if !work.is_empty() { wide(work, 13.0, TEXT) + 23.0 } else if sign.is_empty() { 0.0 } else { stamp_wide(sign) + 10.0 }
+    let sub = g.right - tx - 12.0 - (if slim { std.num.max(mw, 72.0) } else { std.num.max(mw, 214.0) })
+    let size: f32 = if small { 14.0 } else { 15.0 }
+    say(mut v, "a${t.path}", clip_mid(t.name(), room(sub, size)), tx, y - (if small { 3.0 } else { 4.0 }), size, TEXT, if on { p.text } else { p.body })
+    let base = y + (if small { 14.0 } else { 17.0 })
+    let held = if t.alone > 0 { count(t.alone, "commit", "commits") } else { "" }
+    if t.only > 0 {
+        let files = if slim { "${t.only} ignored" } else { count(t.only, "ignored file", "ignored files") }
+        held = if held.is_empty() { files } else { "$held${if slim { ", " } else { " and " }}$files" }
+    }
+    let at = tx
+    if !held.is_empty() { let words = clip("$held only here", room(sub, 12.0)); say(mut v, "b${t.path}", words, at, base, 12.0, TEXT, p.red); at += wide(words, 12.0, TEXT) }
+    let parts: Vec<str> = []
+    if t.branch.is_empty() { parts.push("no branch") }
+    if !t.ours { parts.push("not made by shunt") }
+    if t.ahead > t.alone { parts.push("${t.ahead} ahead") }
+    if t.behind > 0 { parts.push("${t.behind} behind ${r.into}") }
+    if parts.is_empty() && held.is_empty() { parts.push(if t.dirty > 0 { "no commits yet" } else { "same as ${r.into}" }) }
+    // The last ones give way first.
+    while !parts.is_empty() {
+        let words = "${if held.is_empty() { "" } else { ", " }}${std.text.join(parts, ", ")}"
+        if at + wide(words, 12.0, TEXT) <= tx + sub { say(mut v, "c${t.path}", words, at, base, 12.0, TEXT, p.dim); break }
+        parts.truncate(parts.len() - 1)
+    }
+    let up: f32 = if slim && work.is_empty() { 8.0 } else { 0.0 }
+    let own = space_or(t.own, "measuring")
+    if !slim { say_to(mut v, "e${t.path}", own, g.right - 146.0, y + 5.0, 13.0, TEXT, p.dim) } else if work.is_empty() { say_to(mut v, "e${t.path}", own, g.right - 12.0, base + 1.0, 12.0, TEXT, p.dim) }
+    if !work.is_empty() { say_to(mut v, "m${t.path}", work, g.right - 12.0, y + 5.0, 13.0, TEXT, p.red) }
+    else if t.dirty > 0 { stamp(mut v, "m${t.path}", sign, g.right - 10.0 - stamp_wide(sign), y - 10.0 - up, p.amber, p) }
+    else { say_to(mut v, "m${t.path}", sign, g.right - 12.0, y + 5.0 - up, 13.0, TEXT, p.dim) }
+}
+
+/// What the last deed did, until the next one or until it's closed.
+priv fn said(mut v: ui.View<Msg>, s: State, g: Sheet, p: Look) {
+    let q = s.said.clone() ?? return
+    let w = g.right - g.list - 32.0
+    let lines = s.said_lines(g.right - g.list)
+    let n = std.num.min(lines.len(), 6)
+    let h = 18.0 + n.to_f32() * 20.0
+    let y = g.h - h - 20.0
+    block(mut v, "saidbox", g.list + 32.0, y, w, h, p.paper, .Some(p.line))
+    for k in 0..n { say(mut v, "said$k", if k == 5 && lines.len() > 6 { "${lines.len() - 5} more lines" } else { lines[k].clone() }, g.list + 46.0, y + 24.0 + k.to_f32() * 20.0, 13.0, TEXT, p.body) }
+    if !q.copy.is_empty() {
+        let words = if cells(q.copy) <= 12 { "copy ${q.copy}" } else { "copy all" }
+        link(mut v, "saidcopy", words, g.right - 44.0 - wide(words, 12.0, TEXT), y + 24.0, 12.0, p.red, .CopySaid, p)
+    }
+    link(mut v, "saidx", "×", g.right - 22.0, y + 25.0, 15.0, p.dim, .Hush, p)
+}
+
+/// What the arrow keys do in the list.
+fn repo_step(s: State, i: u64, g: Sheet, down: bool) -> Option<Msg> {
+    let n = s.hearts[i].trees.len()
+    if n == 0 { return .None }
+    let here: Option<u64> = if s.at is .Some(a) { s.hearts[i].trees.find_index { t => t.path == a } } else { .None }
+    let to: u64 = if here is .Some(k) { if down { std.num.min(k + 1, n - 1) } else if k > 0 { k - 1 } else { 0 } } else if down { 0 } else { n - 1 }
+    let first = if to < g.first { to } else if to >= g.first + g.fit { to + 1 - g.fit } else { g.first }
+    .Some(.At(s.hearts[i].trees[to].path.clone(), first.to_f32()))
+}

@@ -1,0 +1,69 @@
+name: check
+on:
+  push: { branches: [main] }
+  pull_request:
+  schedule: [{ cron: "17 4 * * 1" }] # gitleaks learns new keys, so old commits are read again each week
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  private:
+    name: no secrets, nothing private
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0, persist-credentials: false }
+      - name: gitleaks, all commits
+        env:
+          VERSION: 8.30.1
+          SUM: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLo gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v$VERSION/gitleaks_${VERSION}_linux_x64.tar.gz"
+          echo "$SUM  gitleaks.tar.gz" | sha256sum -c -
+          tar xzf gitleaks.tar.gz gitleaks
+          ./gitleaks git --redact --no-banner --verbose "$GITHUB_WORKSPACE"
+      - name: private files, home folders, trailers
+        if: always()
+        run: .githooks/guard all
+      - name: shell scripts
+        if: always()
+        run: |
+          shellcheck -S warning .githooks/* install-app.sh embed.sh page/build.sh
+          shellcheck -S error test.sh
+      - name: page.blood is made from map.html
+        if: always()
+        run: ./embed.sh && git diff --exit-code --stat
+
+  test:
+    name: test on ${{ matrix.os }}
+    needs: private
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-24.04, macos-15] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: install Blood
+        env:
+          VERSION: 0.0.21
+          FROM: d0f1fb99ba1e15a87be89abb46f639b098c51b8b
+          SUM: 274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://raw.githubusercontent.com/anomalyco/blood/$FROM/tools/install/install.sh"
+          echo "$SUM  install.sh" | shasum -a 256 -c -
+          sh install.sh --version "$VERSION"
+          echo "$HOME/.blood/bin" >>"$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood check --all-errors
+      - run: blood build shunt.main -o shunt
+      - run: blood test --timeout 600
+      - run: ./test.sh

@@ -1,0 +1,317 @@
+/// The threads behind the window. One looks for repos, one reads the repo that is open, and a few do what is asked.
+namespace shunt.app
+
+/// What goes between the window and the threads.
+struct Mail {
+    news: Vec<shunt.view.News> = []
+    orders: Vec<shunt.view.Order> = []
+    /// The folder the search is in, and what the page says of it, which changes slowly enough to be read.
+    at: str = ""
+    place: str = ""
+    look: bool = true
+    /// Repos the search found and nobody has read yet, and how many are being read.
+    unread: Vec<str> = []
+    reading: u64 = 0
+    /// Requests to Claude that somebody stopped.
+    stops: Vec<u64> = []
+    /// The program that is Claude Code. The tests have one of their own.
+    claude: str = "claude"
+    /// The repo whose page is open, and whether it has to be read now, sizes too.
+    open: Option<str> = .None
+    fresh: bool = false
+    /// Repos something is done in. Nobody reads them meanwhile, as half a removal looks like a broken repo.
+    busy: Vec<str> = []
+    /// How many deeds ended. What was read before the last one ended is out of date.
+    turn: u64 = 0
+    sight: shunt.view.Sight = .Front
+    still: bool = false
+    wall: u64 = 0
+    stop: bool = false
+}
+
+/// Between two reads of the open repo.
+const AGAIN: u64 = 4_000_000_000
+
+/// Waits its turn at the mail.
+priv fn at_mail<R>(mail: u64, f: (mut Mail) -> R) -> R needs { std.sys.Clock } {
+    loop {
+        if std.hot.try_with_box_mut<Mail, R>(mail, f) is .Some(r) { return r }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn stopped(mail: u64) -> bool needs { std.sys.Clock } { at_mail<bool>(mail, |mut m: Mail| m.stop) }
+priv fn post(mail: u64, n: shunt.view.News) needs { std.sys.Clock } { at_mail<()>(mail, |mut m: Mail| { m.news.push(n.clone()) }) }
+
+/// Tells the window what is in a repo. Reads again if something was done there meanwhile. While something is being
+/// done there it waits if `patient`, and else returns false.
+priv fn tell_repo(mail: u64, path: str, names: bool, patient: bool) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let failed = false
+    loop {
+        let (free, turn, stop) = at_mail<(bool, u64, bool)>(mail, |mut m: Mail| (!m.busy.contains(path), m.turn, m.stop))
+        if stop { return true }
+        if !free && !patient { return false }
+        if !free { std.sys.Clock.sleep(std.time.millis(50)); continue }
+        let news = read_repo(path, names)
+        // A worktree that goes while it's read looks like a broken repo, but only once.
+        if news is .Broken { .. } { if !failed { failed = true; continue } }
+        if at_mail<bool>(mail, |mut m: Mail| { let same = m.turn == turn && !m.busy.contains(path); if same { m.news.push(news.clone()) }; same }) { return true }
+    }
+}
+
+/// Looks for repos when asked to. The hands read what is in each as soon as it's found, so nothing waits for the
+/// end of the search. Sizes come last.
+priv fn seek(mail: u64, home: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, shunt.Disk, std.tasks.Tasks } {
+    let known: Vec<str> = []
+    loop {
+        let (go, stop) = at_mail<(bool, bool)>(mail, |mut m: Mail| { let go = m.look; m.look = false; (go, m.stop) })
+        if stop { return }
+        if !go { std.sys.Clock.sleep(std.time.millis(150)); continue }
+        let found: Vec<str> = []
+        let skipped = walk(home) { w =>
+            if w.repo {
+                found.push(w.at.clone())
+                post(mail, .Found { path: w.at.clone(), name: shunt.leaf(w.at) })
+                if has_worktrees(w.at) { at_mail<()>(mail, |mut m: Mail| { m.unread.push(w.at.clone()) }) } else { post(mail, .Read { path: w.at.clone(), into: head_of(w.at), trees: [], here: [], far: [] }) }
+            }
+            at_mail<bool>(mail, |mut m: Mail| { m.at = w.at.clone(); !m.stop })
+        }
+        for k in known { if !found.contains(k) { post(mail, .Gone(k.clone())) } }
+        known = found
+        while at_mail<bool>(mail, |mut m: Mail| !m.stop && (m.reading > 0 || !m.unread.is_empty())) { std.sys.Clock.sleep(std.time.millis(30)) }
+        if stopped(mail) { return }
+        post(mail, .Looked { skipped, at: (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() })
+        for path in [f.clone() for f in known if has_worktrees(f)] {
+            if stopped(mail) { return }
+            if weigh_disk(path) is .Some(n) { post(mail, n) }
+        }
+    }
+}
+
+/// Reads the open repo again and again while somebody can see it.
+priv fn follow(mail: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, shunt.Disk, std.tasks.Tasks } {
+    let last: u64 = 0
+    loop {
+        let (open, fresh, seen, stop) = at_mail<(Option<str>, bool, bool, bool)>(mail, |mut m: Mail| { let f = m.fresh; m.fresh = false; (m.open.clone(), f, !(m.sight is .Hidden), m.stop) })
+        if stop { return }
+        if open is .Some(path) {
+            if fresh || (seen && std.sys.Clock.now() > last + AGAIN) {
+                // The person may open another repo while this one is busy, so it doesn't wait here.
+                if !tell_repo(mail, path, fresh, false) {
+                    if fresh { at_mail<()>(mail, |mut m: Mail| { m.fresh = true }) }
+                    std.sys.Clock.sleep(std.time.millis(100))
+                    continue
+                }
+                if fresh { if weigh_disk(path) is .Some(n) { post(mail, n) } }
+                last = std.sys.Clock.now()
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+/// The repo an order is about. Nothing for those that touch none.
+priv fn repo_of(o: shunt.view.Order) -> str {
+    match o {
+        .Make { repo, .. } | .Merge { repo, .. } | .Weigh { repo, .. } | .Remove { repo, .. } | .Sweep { repo, .. } | .SaveMain { repo, .. } | .SaveTree { repo, .. } | .Unland { repo, .. } => repo.clone(),
+        _ => "",
+    }
+}
+
+/// The first order whose repo is free, which is then busy.
+priv fn Mail.take(mut m: Mail) -> Option<shunt.view.Order> {
+    for i in 0..m.orders.len() {
+        if m.orders[i] is .Ask { .. } | .Mend { .. } { continue }
+        let repo = repo_of(m.orders[i])
+        if m.busy.contains(repo) { continue }
+        if !repo.is_empty() { m.busy.push(repo) }
+        return try { .Some(m.orders.remove(i)?) } catch { std.NotFound { .. } => .None }
+    }
+    .None
+}
+
+/// The first request to Claude.
+fn Mail.take_talk(mut m: Mail) -> Option<shunt.view.Order> {
+    let i = m.orders.find_index({ o => o is .Ask { .. } | .Mend { .. } }) ?? return .None
+    try { .Some(m.orders.remove(i)?) } catch { std.NotFound { .. } => .None }
+}
+
+/// Stops a request to Claude. One that nobody began yet is over at once.
+fn Mail.halt(mut m: Mail, id: u64) {
+    let i = m.orders.find_index({ o => match o { .Ask { id: q, .. } | .Mend { id: q, .. } => q == id, _ => false } }) ?? { m.stops.push(id); return }
+    let _ = m.orders.remove(i) catch { std.NotFound { .. } => return }
+    m.news.push(.Told { id, said: .End { ok: false, words: "" } })
+}
+
+/// Tells what came of an order, and frees its repo. After a `deed` an open page is read again.
+priv fn Mail.ended(mut m: Mail, repo: str, news: Vec<shunt.view.News>, deed: bool) {
+    for n in news { m.news.push(n.clone()) }
+    if repo.is_empty() { return }
+    m.busy.retain { b => b != repo }
+    m.turn += 1
+    if deed && m.open == .Some(repo.clone()) { m.fresh = true }
+}
+
+/// Does what is asked, one thing at a time in a repo. Several of these run, so a long copy in one repo
+/// doesn't hold up another.
+priv fn hand(mail: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
+    loop {
+        // What wasn't begun when the window closes isn't begun.
+        let (order, stop) = at_mail<(Option<shunt.view.Order>, bool)>(mail, |mut m: Mail| (if m.stop { .None } else { m.take() }, m.stop))
+        if stop { return }
+        if order is .Some(o) {
+            let news = obey(o)
+            let repo = repo_of(o)
+            at_mail<()>(mail, |mut m: Mail| { m.ended(repo, news, !(o is .Weigh { .. })) })
+            continue
+        }
+        // Nothing asked for: help the search along.
+        let unread = at_mail<Option<str>>(mail, |mut m: Mail| { let n = m.unread.pop() catch { std.NotFound { .. } => return .None }; m.reading += 1; .Some(n) })
+        if unread is .Some(path) {
+            let _ = tell_repo(mail, path, false, true)
+            at_mail<()>(mail, |mut m: Mail| { m.reading -= 1 })
+        } else { std.sys.Clock.sleep(std.time.millis(60)) }
+    }
+}
+
+/// Does one thing, and says what came of it.
+fn obey(o: shunt.view.Order) -> Vec<shunt.view.News> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
+    match o {
+        .Make { repo, name } => make(repo, name),
+        .Merge { repo, tree } => [merge(repo, tree)],
+        .Weigh { repo, tree } => [weigh(repo, tree, "")],
+        .Remove { repo, tree, seen } => { let n = remove(repo, tree, seen); if n is .Refused { .. } { [read_repo(repo, false), n] } else { [n] } },
+        .Sweep { repo, trees } => [sweep(repo, trees)],
+        .Finder(path) => run("open", ["-a", "Finder", path.clone()]),
+        .Terminal(path) => run("open", ["-a", "Terminal", path.clone()]),
+        // An app opened from Finder has no language set, and then pbcopy spoils letters like đ.
+        .Copy(text) => run("sh", ["-c", "printf %s \"$$1\" | LC_ALL=en_US.UTF-8 pbcopy", "sh", text.clone()]),
+        .SaveMain { id, repo, files, words } => {
+            let done = try { shunt.save_main(shunt.open_repo_at(repo)?, files, words)?; "" } catch { shunt.Stop { message } => message.clone() }
+            [read_repo(repo, false), saved(id, done)]
+        }
+        .SaveTree { id, repo, tree, count, words } => {
+            let done = try {
+                let files = shunt.unsaved(tree)?
+                if files.len() != count { fail shunt.Stop { message: "there are ${files.len()} files now, and you were asked about $count. look at them again" } }
+                shunt.save_tree(shunt.open_repo_at(repo)?, tree, files, words)?
+                ""
+            } catch { shunt.Stop { message } => message.clone() }
+            [read_repo(repo, false), saved(id, done)]
+        }
+        .Unland { id, repo, tree, from, to } => {
+            let done = try { shunt.unland(shunt.open_repo_at(repo)?, tree, from, to)?; "" } catch { shunt.Stop { message } => message.clone() }
+            [read_repo(repo, false), .Told { id, said: if done.is_empty() { .Undone } else { .End { ok: false, words: "not undone. $done." } } }]
+        }
+        .Open(_) | .Shut | .Look | .Halt(_) | .Ask { .. } | .Mend { .. } => [],
+    }
+}
+
+/// How a commit went, where `why` is empty if it did.
+priv fn saved(id: u64, why: str) -> shunt.view.News { .Told { id, said: if why.is_empty() { .Saved } else { .End { ok: false, words: "not committed. ${std.text.replace(why, "\t", "  ")}" } } } }
+
+/// The lines of git's words. The page has no tabs.
+priv fn tidy(message: str) -> Vec<str> { [l.trim() for l in std.text.replace(message, "\t", "  ").lines() if !l.trim().is_empty()] }
+
+/// Runs a small program. Only a failure is worth a word.
+priv fn run(program: str, args: Vec<str>) -> Vec<shunt.view.News> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let out = std.sys.Process.run_status(cmd) catch { _ => return [.Refused { repo: "", tree: "", lines: ["can't run $program."], fix: false }] }
+    if out.status == std.sys.Exit.Code(0) { [] } else { [.Refused { repo: "", tree: "", lines: ["that didn't work.", out.stderr.trim()], fix: false }] }
+}
+
+priv fn make(repo: str, name: str) -> Vec<shunt.view.News> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
+    let start = std.sys.Clock.now()
+    let made = try { shunt.new_fork(shunt.open_repo_at(repo)?, name, [], false)? } catch { shunt.Stop { message } => return [.NotMade { repo: repo.clone(), why: message.clone() }] }
+    let line = "made $name in ${shunt.show_ms((std.sys.Clock.now() - start) / 1_000_000)}."
+    if !made.follows.is_empty() { line.push(" it follows ${made.follows}, as git last fetched it.") }
+    if made.rebuilt > 0 { line.push(" cargo builds ${made.rebuilt} units again.") }
+    // The row has to be there before its vessel can grow.
+    [read_repo(repo, true), .Made { repo: repo.clone(), tree: made.path.clone(), line }]
+}
+
+priv fn merge(at: str, tree: str) -> shunt.view.News needs { std.sys.Fs, std.sys.Process } {
+    let line = try { shunt.merge_at(shunt.open_repo_at(at)?, tree)? } catch { shunt.Stop { message } => {
+        let clash = try { shunt.clashes_at(shunt.open_repo_at(at)?, tree)? } catch { shunt.Stop { .. } => [] }
+        let into = try { shunt.into_of(shunt.open_repo_at(at)?) } catch { shunt.Stop { .. } => "main" }
+        // Uncommitted files come before a conflict, so a conflict is only the reason when git's words say so.
+        let is_clash = !clash.is_empty() && message.contains(" conflicts with ")
+        let lines: Vec<str> = ["not merged. nothing was changed."]
+        if is_clash { lines.push("it conflicts with $into in"); for c in clash { lines.push(c.clone()) } } else { lines.append_move(tidy(message)) }
+        // Whether there is something that resolving can do.
+        let fix = is_clash || try { shunt.snag(shunt.open_repo_at(at)?, tree)? is .Blocked { .. } | .Unsaved(_) } catch { shunt.Stop { .. } => false }
+        return .Refused { repo: at.clone(), tree: tree.clone(), lines, fix }
+    } }
+    // Main has the work now. Whether the worktree goes is asked as if nothing had come before.
+    try {
+        let repo = shunt.open_repo_at(at)?
+        let build = shunt.build_line(repo)
+        let gone = shunt.done_at(repo, tree, .None)?
+        let more = if build.is_empty() { "" } else { " the main checkout isn't built again: that's $build, which the app doesn't run." }
+        if gone.lost > 0 { more.push(" ${gone.recovery()}") }
+        .Merged { repo: at.clone(), tree: tree.clone(), line: "$line, removed it${if gone.branch.is_empty() { "" } else { " and its branch" }}.$more", stays: "", copy: short(gone.head) }
+    } catch { shunt.Stop { message } => .Merged { repo: at.clone(), tree: tree.clone(), line, stays: message.clone(), copy: "" } }
+}
+
+priv fn refused(at: str, tree: str, message: str) -> shunt.view.News {
+    let lines: Vec<str> = ["not removed."]
+    lines.append_move(tidy(message))
+    .Refused { repo: at.clone(), tree: tree.clone(), lines, fix: false }
+}
+
+/// What removing `tree` would lose now. `changed` names what is new since the person was asked.
+priv fn weigh(at: str, tree: str, changed: str) -> shunt.view.News needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let repo = shunt.open_repo_at(at)?
+        let (held, print) = shunt.weigh(repo, tree)?
+        let now = tree_of(held)
+        if now.alone > 0 { now.lone = shunt.alone_at(repo, tree)? }
+        .Weighed { repo: at.clone(), tree: now, print, changed: changed.clone() }
+    } catch { shunt.Stop { message } => refused(at, tree, message) }
+}
+
+priv fn remove(at: str, tree: str, seen: Option<Vec<str>>) -> shunt.view.News needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let gone = shunt.done_at(shunt.open_repo_at(at)?, tree, seen)?
+        let line = "removed ${shunt.leaf(tree)}${if gone.branch.is_empty() { "" } else { " and its branch" }}. its last commit was ${short(gone.head)}.${if gone.note.is_empty() { "" } else { " ${gone.note}." }}"
+        if gone.lost > 0 { line.push(" git branch NAME ${gone.head}") }
+        .Removed { repo: at.clone(), tree: tree.clone(), line, copy: short(gone.head) }
+    } catch { shunt.Stop { message } => {
+        if message.starts_with(shunt.CHANGED) { return weigh(at, tree, message[shunt.CHANGED.len()..message.len()].clone()) }
+        if seen is .Some(_) { return refused(at, tree, message) }
+        // It held nothing when the button was drawn. Name what is there now.
+        if weigh(at, tree, "") is .Weighed { tree: now, .. } {
+            let lines: Vec<str> = ["kept. this appeared while you looked:"]
+            for f in now.files { lines.push(f.clone()) }
+            for f in now.some { lines.push(f.clone()) }
+            if lines.len() > 1 { return .Refused { repo: at.clone(), tree: tree.clone(), lines, fix: false } }
+        }
+        refused(at, tree, message)
+    } }
+}
+
+/// Removes those of `trees` that `shunt clean` would remove at this moment, each looked at again just before.
+priv fn sweep(at: str, trees: Vec<str>) -> shunt.view.News needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let gone: Vec<str> = []
+    let names: Vec<str> = []
+    let kept: Vec<str> = []
+    let held = try { shunt.held_of(shunt.open_repo_at(at)?)? } catch { shunt.Stop { message } => return .Swept { repo: at.clone(), gone, lines: ["removed nothing. $message"], copy: "" } }
+    for path in trees {
+        try {
+            let i = held.find_index({ h => h.facts.path == path }) ?? fail shunt.Stop { message: "it isn't there any more" }
+            let h = held[i]
+            if !h.facts.kept.is_empty() { fail shunt.Stop { message: h.facts.kept.clone() } }
+            let t = tree_of(h)
+            let repo = shunt.open_repo_at(at)?
+            if !repo.all.any({ w => w.path == path && w.head == h.facts.head && w.branch == h.facts.branch }) { fail shunt.Stop { message: "its branch changed" } }
+            let went = shunt.sweep_one(repo, path)?
+            if went.lost > 0 { kept.push(went.recovery()) }
+            names.push("${t.name()} ${short(went.head)}")
+            gone.push(path.clone())
+        } catch { shunt.Stop { message } => kept.push("kept ${shunt.leaf(path)}: $message.") }
+    }
+    let lines: Vec<str> = [if gone.is_empty() { "removed nothing." } else { "removed ${gone.len()} and ${if gone.len() == 1 { "its branch" } else { "their branches" }}${if gone.len() > 3 { "" } else { ": ${std.text.join(names, ", ")}" }}." }]
+    lines.append_move(move kept)
+    .Swept { repo: at.clone(), gone, lines, copy: std.text.join(names, "\n") }
+}

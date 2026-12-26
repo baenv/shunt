@@ -1,0 +1,176 @@
+/// Each state is reached as a person would reach it: with presses, and with news from the app.
+namespace shunt.shots
+
+const NOW: u64 = 1_790_000_000
+
+
+struct Shoot { s: shunt.view.State, scene: ui.Scene<shunt.view.Msg> }
+
+fn Shoot.go(mut q: Shoot, move m: shunt.view.Msg) { ui.dispatch_with(mut q.scene, mut q.s, move m, shunt.view.draw, shunt.view.on) }
+/// Asks Claude, who says `said` and is done when `done`.
+fn Shoot.ask(mut q: Shoot, words: str, said: Vec<shunt.view.Said>) {
+    q.go(.Draft(words.clone()))
+    q.go(.Send)
+    q.hears(said)
+}
+
+/// News of the latest request.
+fn Shoot.hears(mut q: Shoot, said: Vec<shunt.view.Said>) {
+    let id: u64 = 0
+    for o in q.s.out { match o { .Ask { id: a, .. } | .Mend { id: a, .. } => { id = a }, _ => () } }
+    q.s.hear(.Told { id, said: .Start })
+    for x in said { q.s.hear(.Told { id, said: x.clone() }) }
+}
+
+fn Shoot.frames(mut q: Shoot, n: u64) { for _ in 0..n { q.go(.Frame) } }
+
+/// A tree of the first repo.
+priv fn tree(branch: str) -> str { "/Users/you/code/storefront.shunt/${std.text.replace(branch, "/", "-")}" }
+
+fn pose(name: str, mut q: Shoot) -> bool {
+    let shop = "/Users/you/code/storefront"
+    let bill = "/Users/you/code/billing-api"
+    let cdn = "/Users/you/.claude/worktrees/agent-image-cdn"
+    let trees = [t.clone() for t in q.s.hearts[0].trees]
+    match name {
+        "vault" => { q.frames(68); return true }
+        "askvault" => { q.frames(68); q.ask("cái nào xóa được mà không mất gì?", [.Text("ba repo có worktree xóa được: storefront có hai, billing-api một, data-pipeline hai. lớn nhất là old-tax-rules, 5 GB.\n[[open billing-api]]\n[[open data-pipeline]]"), .End { ok: true, words: "" }]); q.frames(1); return true }
+        "scanning" => { q.s.looking = true; q.s.looked = 0; q.s.place = "/Users/you/code"; q.s.hearts.truncate(12); q.frames(50); return true }
+        "came1" | "came2" | "came3" | "came4" | "came5" => {
+            q.s.welcome = .Some(0); q.s.looking = true
+            let n: u64 = if name == "came1" { 14 } else if name == "came2" { 25 } else if name == "came3" { 34 } else { 130 }
+            if name != "came5" { for h in mut q.s.hearts { if h.trees.is_empty() { h.stand = .Waiting } } }
+            q.frames(n)
+            if name == "came5" { q.s.looking = false; q.frames(60) }
+            return true
+        }
+        "crowd" => { crowd(mut q.s); q.s.hearts[1].name = "api"; q.s.hearts[2].name = "api"; q.s.hearts[3].stand = .Broken("fatal"); q.s.skipped = 1; q.frames(2); return true }
+        "scrolled" => { crowd(mut q.s); q.go(.Wheel(180.0, 2000.0)); q.frames(2); return true }
+        "search" => { q.go(.Find("data")); q.frames(2); return true }
+        "nohit" => { q.go(.Find("dta")); return true }
+        "none" => { q.s.hearts = []; return true }
+        "go1" => { q.go(.Into(shop.clone())); q.frames(11); return true }
+        "go2" => { q.go(.Into(shop.clone())); q.frames(22); return true }
+        "go3" => { q.go(.Into(shop.clone())); q.frames(34); return true }
+        "broken" => { q.s.hearts[3].stand = .Broken("fatal: not a git repository: /Users/you/work/design-tokens/.git/worktrees/x"); q.go(.Into("/Users/you/work/design-tokens")); q.frames(60); return true }
+        "last" => { q.s.hearts[0].trees = []; q.go(.Into(shop.clone())); q.frames(60); return true }
+        "many" | "manyopen" | "sweep9" | "swept9" => crowd(mut q.s)
+        "ignored" | "merged" => { q.go(.Into(bill.clone())); q.frames(60); q.go(.Pick("$bill.shunt/invoices-v2")); if name == "merged" { q.go(.Merge); q.s.hear(.Merged { repo: bill.clone(), tree: "$bill.shunt/invoices-v2", line: "", stays: "it holds ignored files", copy: "" }) }; q.frames(1); return true }
+        "branch" => { q.s.hearts[0].into = "release-7" }
+        "detached" | "detachedsure" => { q.s.hearts[0].trees[3].branch = "" }
+        "foreign2" => { q.s.hearts[0].trees[3].alone = 0; q.s.hearts[0].trees[3].ahead = 0; q.s.hearts[0].trees[3].why = .Unsure }
+        "running" | "runningask" => { q.s.hearts[0].trees[4].busy = "node (4211) is running in it"; q.s.hearts[0].trees[4].why = .Holds }
+        "elsewhere" => { q.s.hearts[0].trees[5].ahead = 4; q.s.hearts[0].trees[5].why = .Unmerged }
+        "made" => { q.s.hearts[0].trees.truncate(5); q.s.hearts[0].trees.push(trees[5].clone()) }
+        _ => ()
+    }
+    q.go(.Into(shop.clone()))
+    q.frames(110)
+    match name {
+        "repo" | "many" => ()
+        "manyopen" => q.go(.Pick(q.s.hearts[0].trees[4].path.clone()))
+        "panel" | "branch" => q.go(.Pick(tree("search-ranking")))
+        "dirty" => q.go(.Pick(tree("checkout-redesign")))
+        "cango" => q.go(.Pick(tree("upgrade-react")))
+        "running" => q.go(.Pick(trees[4].path.clone()))
+        "runningask" => { q.go(.Pick(trees[4].path.clone())); q.go(.Remove); q.s.hear(.Weighed { repo: shop.clone(), tree: q.s.hearts[0].trees[4].clone(), print: [], changed: "" }) }
+        "elsewhere" => q.go(.Pick(tree("fix/footer-links")))
+        "foreign" | "foreign2" | "detached" => q.go(.Pick(cdn.clone()))
+        "foreignask" | "detachedsure" => { q.go(.Pick(cdn.clone())); q.go(.Remove); q.s.hear(.Weighed { repo: shop.clone(), tree: q.s.hearts[0].trees[3].clone(), print: [], changed: "" }) }
+        "sure" | "sureold" => { q.go(.Pick(trees[0].path.clone())); q.go(.Remove); q.s.hear(.Weighed { repo: shop.clone(), tree: trees[0].clone(), print: [], changed: if name == "sureold" { "src/checkout/step.tsx" } else { "" } }) }
+        "sure1" => { q.go(.Pick(trees[2].path.clone())); q.go(.Remove); q.s.hear(.Weighed { repo: shop.clone(), tree: trees[2].clone(), print: [], changed: "" }) }
+        "sweep" | "sweep9" => q.go(.Sweep)
+        "swept" => { q.go(.Sweep); q.go(.Sure); q.s.hear(.Swept { repo: shop.clone(), gone: [trees[4].path.clone()], lines: ["removed 1 and its branch: upgrade-react 9c1e0b2.", "kept fix/footer-links: 1 file isn't committed."], copy: "9c1e0b2" }) }
+        "swept9" => { q.go(.Sweep); q.go(.Sure); q.s.hear(.Swept { repo: shop.clone(), gone: [], lines: ["removed 7 and their branches.", "kept agent/nav: 1 file isn't committed.", "kept agent/seo: it isn't merged."], copy: "all of it, more than twelve" }) }
+        "clash" => { q.go(.Pick(trees[1].path.clone())); q.go(.Merge); q.s.hear(.Refused { repo: shop.clone(), tree: trees[1].path.clone(), lines: ["not merged. nothing was changed.", "it conflicts with main in", "src/rank.ts", "src/score.ts"], fix: true }) }
+        "race" => { q.go(.Pick(trees[4].path.clone())); q.go(.Remove); let more = [t.clone() for t in trees]; more[4].dirty = 1; more[4].files = ["src/pay.ts"]; more[4].why = .Holds; q.s.hear(.Read { path: shop.clone(), into: "main", trees: more, here: [], far: [] }); q.s.hear(.Refused { repo: shop.clone(), tree: trees[4].path.clone(), lines: ["kept. this appeared while you looked:", "src/pay.ts"], fix: false }) }
+        "naming" => q.go(.Name)
+        "there" => { q.go(.Name); q.go(.Naming("gift-cards")) }
+        "badname" => { q.go(.Name); q.go(.Naming("fix login")); q.go(.Make); q.s.hear(.NotMade { repo: shop.clone(), why: "'fix login' can't be a branch name." }) }
+        "making" => { q.go(.Name); q.go(.Naming("gift-cards-for-everyone")); q.go(.Make) }
+        "made" => {
+            let more = [t.clone() for t in trees]
+            let new = trees[5].clone()
+            new.branch = "gift-cards"; new.path = tree("gift-cards"); new.behind = 0; new.why = .New; new.own = .None
+            more.push(move new)
+            q.go(.Name); q.go(.Naming("gift-cards")); q.go(.Make)
+            q.s.hear(.Read { path: shop.clone(), into: "main", trees: more, here: [], far: [] })
+            q.s.hear(.Made { repo: shop.clone(), tree: tree("gift-cards"), line: "made gift-cards in 6.4 s." })
+            q.frames(20)
+        }
+        "asking" | "askwork" | "asklong" | "mending" | "mended" | "blocked" | "cantsay" | "noclaude" => {
+            q.go(.Pick(trees[1].path.clone()))
+            let end: shunt.view.Said = .End { ok: true, words: "" }
+            match name {
+                "asking" => q.ask("what does this branch change, and is it ready?", [.Text("it ranks products by margin when two scores tie, in src/rank.ts and src/score.ts. seven commits, all committed. main has eleven commits it lacks, none in the same files, so the merge is clean.\n[[merge search-ranking]]\n[[open checkout-redesign]]"), move end])
+                "askwork" => { q.ask("what does this branch change, and is it ready?", [.Step("reading rank.ts"), .Step("looking for sortByScore")]); q.s.wall += 17 }
+                "asklong" => { for w in ["what is in here?", "which one should I merge first?"] { q.ask(w, [.Text("search-ranking first. it touches two files that nothing else touches.\ncheckout-redesign comes after, as it has three files that aren't committed. fix/cart-rounding is one line and can go in whenever you like.\n[[merge search-ranking]]\n[[commit checkout-redesign | move the address form into its own step]]\n[[resolve fix/cart-rounding]]\n[[open checkout-redesign]]"), .End { ok: true, words: "" }]) } }
+                "noclaude" => q.ask("is it ready?", [.End { ok: false, words: "Claude Code isn't installed, or isn't where the app looks. see: claude.com/claude-code" }])
+                "mending" => { q.go(.Resolve); q.hears([.Step("making a scratch copy"), .Step("reading rank.ts"), .Step("changing rank.ts")]); q.s.wall += 74 }
+                "mended" => { q.go(.Resolve); let more = [t.clone() for t in trees]; more[1].behind = 0; more[1].ahead = 8; more[1].alone = 8; q.s.hear(.Read { path: shop.clone(), into: "main", trees: more, here: [], far: [] }); q.hears([.Text("rank.ts: main split the sort into two passes, this branch added the margin as a tie break. the second pass now breaks ties by margin.\nlook at the order of the search page with equal scores."), .Landed { from: "a", to: "b" }, .Offer { label: "merge search-ranking into main", deed: .Merge(trees[1].path.clone()) }, .End { ok: true, words: "search-ranking has main in it now. nothing in main was changed." }]) }
+                "cantsay" => { q.go(.Resolve); q.hears([.Text("[[ask main sets the page size to 24, this branch to 48. which one? | 24, as in main | 48, as in this branch]]"), .End { ok: true, words: "still open: src/rank.ts. nothing was changed." }]) }
+                _ => { q.go(.Merge); q.s.hear(.Refused { repo: shop.clone(), tree: trees[1].path.clone(), lines: ["not merged. nothing was changed.", "main has changes that aren't committed in 2 files the merge needs: CLAUDE.md, video/scripts/voice.mjs. commit them there first"], fix: true }); q.go(.Resolve); q.hears([.Text("the merge would write over 2 files in the main checkout that aren't committed: CLAUDE.md, video/scripts/voice.mjs. they add the voice settings and say how to run them.\ncommit message: Add the voice settings"), .Offer { label: "commit those 2 in main", deed: .SaveMain { files: ["CLAUDE.md", "video/scripts/voice.mjs"], words: "", next: trees[1].path.clone() } }, .Offer { label: "open Terminal in main", deed: .Terminal(shop.clone()) }, .End { ok: true, words: "" }]) }
+            }
+        }
+        "tight" => { q.go(.Pick(trees[1].path.clone())); q.go(.Merge); q.s.hear(.Refused { repo: shop.clone(), tree: trees[1].path.clone(), lines: ["not merged. nothing was changed.", "main has changes that aren't committed in 3 files the merge needs: CLAUDE.md, video/scripts/voice.mjs, PROGRESS.md. commit them there first"], fix: true }); q.go(.Resolve); q.hears([.Step("looking through the files"), .Step("reading voice.mjs"), .Step("reading CLAUDE.md")]); q.s.wall += 7; q.frames(60) }
+        "refused" => { q.go(.Pick(trees[1].path.clone())); q.go(.Merge); q.s.hear(.Refused { repo: shop.clone(), tree: trees[1].path.clone(), lines: ["not merged. nothing was changed.", "main has changes that aren't committed in 2 files the merge needs: CLAUDE.md, video/scripts/voice.mjs. commit them there first"], fix: true }) }
+        "barred" => { q.s.hearts[0].trees[1].bars = "it has submodules, with git data of their own. look in them first, as this deletes them and all that is only here:\ngit -C '/Users/you/code/storefront' worktree remove --force '/Users/you/code/storefront.shunt/search-ranking'"; q.go(.Pick(trees[1].path.clone())); q.go(.Remove) }
+        "busy" => { q.go(.Pick(trees[1].path.clone())); q.go(.Merge) }
+        "said" => { q.go(.Pick(trees[1].path.clone())); q.go(.Merge); q.s.hear(.Merged { repo: shop.clone(), tree: trees[1].path.clone(), line: "merged search-ranking into main, removed it and its branch.", stays: "", copy: "4f2a91c" }) }
+        _ => return false
+    }
+    q.frames(1)
+    true
+}
+
+/// Twenty-two worktrees, with long names.
+priv fn crowd(mut s: shunt.view.State) {
+    let long = ["agent/checkout-address-form-validation-rules", "agent/checkout-address-form-validation-copy", "agent/search-synonyms-for-french-and-german", "fix/image-cache-headers-behind-the-proxy", "agent/move-session-store-to-redis-cluster", "spike/try-streaming-order-exports-to-s3"]
+    let short = ["docs", "typo", "lint", "deps", "logo", "tax", "faq", "nav", "seo"]
+    let (one, none) = (s.hearts[0].trees[0].clone(), s.hearts[0].trees[4].clone())
+    s.hearts[0].trees = []
+    for i in 0..22u64 {
+        let t = if i < 13 { one.clone() } else { none.clone() }
+        t.branch = if i < 13 { "${long[i % 6]}${if i > 5 { "-$i" } else { "" }}" } else { "agent/${short[i - 13]}" }
+        t.path = tree(t.branch)
+        if i < 13 {
+            t.dirty = if i % 4 == 0 { 1 + i % 3 } else { 0 }
+            t.alone = 1 + i % 5
+            t.only = if i % 3 == 0 { 9 } else { 0 }
+            if t.dirty == 0 { t.files = [] }
+            if t.only == 0 { t.some = [] }
+            t.ahead = t.alone
+            t.behind = i * 3
+        } else { t.behind = i - 13 }
+        t.own = .Some((300 + i * 170) * 1_000_000)
+        s.hearts[0].trees.push(move t)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        if args.len() < 3 { std.sys.Stdio.eprintln("shots FONTS OUT name:width:height ..."); return 2 }
+        let bad: u8 = 0
+        for a in args[2..args.len()] {
+            let part = std.text.split(a, ":")
+            let (w, h): (f32, f32) = if part.len() == 3 { ((std.text.parse_u64(part[1]) ?? 1240).to_f32(), (std.text.parse_u64(part[2]) ?? 800).to_f32()) } else { (1240.0, 800.0) }
+            let sh = ui.Window.open(w, h, "shot", .Dark, .Headless { scale: .Retina2x })
+            if !sh.is_open() { return 2 }
+            defer sh.close()
+            for f in shunt.view.FACES { if !sh.font(f.0, "${args[0]}/${f.1}", 0) { std.sys.Stdio.eprintln("no font ${f.1}") } }
+            let _ = sh.font(shunt.view.FAR, shunt.view.FAR_FILE, 0)
+            let scene = ui.Scene.open<shunt.view.Msg>(4096, w, h)
+            scene.prefer(.Instant)
+            let q = Shoot { s: shunt.view.sample(NOW), scene }
+            if !pose(part[0], mut q) { std.sys.Stdio.eprintln("no state ${part[0]}"); bad = 1; continue }
+            for _ in 0..2 {
+                q.scene.pending = .Rebuild(.Msg)
+                let k = q.scene.step_host_with(q.s, mut sh, shunt.view.draw)
+                let _ = sh.present(mut q.scene, k, false)
+            }
+            if !sh.screenshot("${args[1]}/${part[0]}-${w.to_u64()}.png") { std.sys.Stdio.eprintln("no picture of ${part[0]}"); bad = 1 }
+        }
+        bad
+    }
+}

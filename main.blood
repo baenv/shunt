@@ -1,0 +1,116 @@
+namespace shunt
+
+/// What was typed. The words that explain it are in show.blood.
+@derive(cli.Command)
+pub enum Command {
+    New {
+        @cli.Command(positional: true, value_name: "NAME")
+        name: str,
+        skip: Vec<str>,
+        copy: bool,
+    },
+    Ls { json: bool, size: bool },
+    Map,
+    Done {
+        @cli.Command(positional: true, value_name: "NAME")
+        name: str,
+        force: bool,
+    },
+    Merge {
+        @cli.Command(positional: true, value_name: "NAME")
+        name: str,
+    },
+    Clean { dry_run: bool },
+}
+
+priv fn unix_now() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+
+/// Whether to print to stdout in colour.
+priv fn in_colour() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    std.sys.Stdio.is_tty(1) && std.sys.Env.var_non_empty("NO_COLOR") is .None && std.sys.Env.var("TERM") != .Some("dumb")
+}
+
+/// The path goes to stdout alone, so a shell can use it. The rest goes to stderr.
+priv fn run(cmd: Command) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, Disk, std.tasks.Tasks } fails { Stop, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    if cmd is .Map && std.sys.Stdio.is_tty(1) { fail Stop { message: "the map is a web page. put it in a file: shunt map > map.html" } }
+    let repo = open_repo()?
+    match cmd {
+        .New { name, skip, copy } => {
+            let made = new_fork(repo, name, skip, copy)?
+            for c in made.cloned { std.sys.Stdio.eprintln("  + $c") }
+            for l in made.left { std.sys.Stdio.eprintln("  - $l") }
+            if made.rebuilt > 0 { std.sys.Stdio.eprintln("  ! cargo builds ${made.rebuilt} units again, as they carry the path of ${repo.here}") }
+            if !made.follows.is_empty() { std.sys.Stdio.eprintln("  * $name follows ${made.follows}, as git last fetched it") }
+            std.sys.Stdio.eprintln("ok: made $name in ${show_ms((std.sys.Clock.now() - start) / 1_000_000)}")
+            std.sys.Stdio.write_out("${made.path}\n")?
+        },
+        .Map => std.sys.Stdio.write_out(map_page(facts_of(repo, unix_now(), true)?))?,
+        .Ls { json, size } => {
+            let facts = facts_of(repo, unix_now(), size)?
+            std.sys.Stdio.write_out(if json { "${std.json.encode<Facts>(facts)}\n" } else { show_forks(facts, repo.home, in_colour()) })?
+        },
+        .Done { name, force } => std.sys.Stdio.eprintln(show_done(done_fork(repo, name, force)?)),
+        .Merge { name } => {
+            std.sys.Stdio.eprintln(show_done(merge_fork(repo, name)?))
+            if build_main(repo)? { std.sys.Stdio.eprintln("ok: built the main checkout") }
+        },
+        .Clean { dry_run } => {
+            let gone: u64 = 0
+            let back: u64 = 0
+            for s in sweep(repo)? {
+                let size = if s.own is .Some(n) { ", ${show_bytes(n)}" } else { "" }
+                if !s.why.is_empty() { std.sys.Stdio.eprintln("  kept ${s.name}: ${s.why}$size"); continue }
+                if !dry_run {
+                    let went = sweep_one(repo, s.path) catch { Stop { message } => { std.sys.Stdio.eprintln("  kept ${s.name}: $message"); continue } }
+                    if went.lost > 0 { std.sys.Stdio.eprintln("  ${s.name}: ${went.recovery()}") }
+                    if !went.note.is_empty() { std.sys.Stdio.eprintln("  ${went.note}") }
+                }
+                std.sys.Stdio.eprintln("  ${if dry_run { "would remove" } else { "removed" }} ${s.name}$size")
+                gone = gone + 1
+                back = back + (s.own ?? 0)
+            }
+            let size = if back > 0 { ", ${show_bytes(back)} back" } else { "" }
+            std.sys.Stdio.eprintln(if gone == 0 { "ok: nothing to remove" } else { "ok: ${if dry_run { "would remove" } else { "removed" }} $gone$size" })
+        },
+    }
+}
+
+const VERBS: Vec<str> = ["new", "ls", "map", "done", "merge", "clean", "-V", "--version"]
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let args = std.os.args()
+    let verb = if args.is_empty() { "" } else { args[0].clone() }
+    if verb == "-h" || verb == "--help" || verb == "help" {
+        std.sys.Stdio.write_out(USAGE) catch { _ => return 1 }
+        return 0
+    }
+    if !VERBS.contains(verb) {
+        if !verb.is_empty() { std.sys.Stdio.eprintln("unknown command '$verb'") }
+        std.sys.Stdio.eprintln(USAGE.trim())
+        return 2
+    }
+    try {
+        provide { Disk, std.tasks.PoolTasks } { run(cli.parse_versioned<Command>("shunt", "0.1.0", args)?)? }
+        0
+    } catch {
+        Stop { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            1
+        },
+        std.sys.IoError { .. } => 1,
+        u => {
+            if verb.starts_with("-") { return cli.report(u) }
+            if u.code == 0 {
+                std.sys.Stdio.write_out("${usage_of(verb)}\n") catch { _ => return 1 }
+                return 0
+            }
+            // What's wrong, without the library's own usage under it.
+            let code = u.code
+            let text = cli.show(u)
+            std.sys.Stdio.eprintln(text[0..text.find("\n\n") ?? text.len()].trim())
+            std.sys.Stdio.eprintln(usage_of(verb))
+            code
+        },
+    }
+}

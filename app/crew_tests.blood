@@ -1,0 +1,264 @@
+namespace shunt.app
+
+/// A program that answers like Claude Code. `body` runs in the folder it was started in and prints with `say`.
+priv fn fake(base: str, body: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let path = "$base/claude"
+    std.sys.write_text(path, "#!/bin/sh
+say() { printf '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"%s\"}]}}\\n' \"$$1\"; }
+$body
+echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"x\"}'
+") catch { _ => () }
+    let _ = sh("chmod +x '$path'")
+    path
+}
+
+/// Has the worktree at `tree` settled, and returns all that was told.
+fn mended(claude: str, shop: str, tree: str) -> Vec<shunt.view.Said> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let mail = std.hot.box_new_shared<Mail>(Mail { claude: claude.clone() })
+    let last = try { settle(mail, 1_798_000_000_000, shop, tree, "")? } catch { shunt.Stop { message } => .End { ok: false, words: message.clone() } }
+    let out: Vec<shunt.view.Said> = at_mail<Vec<shunt.view.Said>>(mail, |mut m: Mail| m.told())
+    let _ = std.hot.try_box_drop<Mail>(mail)
+    out.push(move last)
+    out
+}
+
+fn Mail.told(m: Mail) -> Vec<shunt.view.Said> {
+    let out: Vec<shunt.view.Said> = []
+    for n in m.news { if n is .Told { said, .. } { out.push(said.clone()) } }
+    out
+}
+
+/// A fork `a` and a main checkout that both changed `note`.
+priv fn torn(shop: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
+    let path = fork_with_work(shop, "a")
+    let _ = sh("cd '$path' && echo mine >note && git commit -qam mine; cd '$shop' && echo yours >note && git commit -qam yours")
+    path
+}
+
+test "a line of Claude's stream becomes words, a step or an end" {
+    let (said, end) = read_reply(std.bytes.of_str("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{\"file_path\":\"/a/b.rs\"}}]}}").view_of())
+    assert said == [.Text("hi"), .Step("reading b.rs")] && end is .None
+    let (_, bad) = read_reply(std.bytes.of_str("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Please run /login\"}").view_of())
+    assert bad == .Some(.Failed("Please run /login"))
+    let (none, last) = read_reply(std.bytes.of_str("not json").view_of())
+    assert none.is_empty() && last is .None
+}
+
+test "a pattern Claude looks for is only shown when it reads as words" {
+    for (pattern, step) in [("sortByScore", "looking for sortByScore"), ("^(<<<<<<<|=======|>>>>>>>)", "looking through the files")] {
+        let line = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Grep\",\"input\":{\"pattern\":\"$pattern\"}}]}}"
+        assert read_reply(std.bytes.of_str(line).view_of()).0 == [.Step(step.clone())]
+    }
+}
+
+test "a question gets no tool that writes, and outside a repo no tool at all" {
+    let args = arguments("claude", CHAT, "p", ["/r"], "")
+    assert args.contains("Read,Glob,Grep") && args.contains("Read(//r/**/.env*)") && args.contains("--restricted")
+    assert !args.any { a => a.starts_with("Edit") || a.starts_with("Write") || a.contains("Bash") }
+    let none = arguments("claude", CHAT, "p", [], "")
+    assert none[none.len() - 2] == "--tools" && none[none.len() - 1].is_empty()
+    assert choices("ok\n[[keep fork a b]]\n[[delete c]]\n[[keep edited d]]") == [("a b", .Fork), ("c", .Gone), ("d", .Kept)]
+}
+
+test "a settled conflict lands in the fork, leaves main alone, and can be undone" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host } {
+        let base = set_up("repo shop")
+        let shop = "$base/shop"
+        let path = torn(shop)
+        let was = sh("git -C '$shop' rev-parse HEAD; git -C '$path' rev-parse HEAD")
+        // One that leaves the marks changes nothing.
+        let left = mended(fake(base, "say 'too hard'"), shop, path)
+        match left[left.len() - 1] { .End { ok, words } => { assert ok && words.contains("still open: note") }, _ => { assert false } }
+        assert sh("git -C '$shop' rev-parse HEAD; git -C '$path' rev-parse HEAD; ls -A '$shop.shunt'") == "${was}a\n"
+        // One that settles it.
+        let all = mended(fake(base, "printf 'mine\\nyours\\n' >note; say 'kept both.'"), shop, path)
+        assert all.contains(.Text("kept both.")) && all.any({ s => s is .Offer { deed: .Merge(_), .. } }) && all[all.len() - 1] is .End { ok: true, .. }
+        assert sh("cat '$path/note'; git -C '$path' status --porcelain; git -C '$path' log -1 --format=%s; cat '$shop/note'; ls -A '$shop.shunt'") == "mine\nyours\nMerge main into a\nyours\na\n"
+        let (from, to) = ("", "")
+        for s in all { if s is .Landed { from: f, to: t } { from = f.clone(); to = t.clone() } }
+        let back: shunt.view.Order = .Unland { id: 1, repo: shop.clone(), tree: path.clone(), from: from.clone(), to: to.clone() }
+        // Not while something new is there.
+        let _ = sh("echo w >'$path/w'")
+        match obey(back)[1] { .Told { said, .. } => { assert said is .End { ok: false, .. } }, _ => { assert false } }
+        let _ = sh("rm '$path/w'")
+        match obey(back)[1] { .Told { said, .. } => { assert said is .Undone }, _ => { assert false } }
+        assert sh("git -C '$shop' rev-parse HEAD; git -C '$path' rev-parse HEAD") == was
+        let _ = sh("rm -rf '$base'")
+    }
+}
+
+test "files in the way are committed alone, and then nothing is in the way" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host } {
+        let base = set_up("repo shop; echo x >shop/other; git -C shop add -A; git -C shop commit -qm other")
+        let shop = "$base/shop"
+        let path = fork_with_work(shop, "a")
+        let _ = sh("cd '$path' && echo same >note && git commit -qam note; cd '$shop' && echo same >note && echo y >>other && echo z >new")
+        let claude = fake(base, "say 'a note.\\n[[message Say the same]]'")
+        let all = mended(claude, shop, path)
+        let deed: shunt.view.Deed = .Say("")
+        for s in all { if s is .Offer { deed: d, .. } { if d is .SaveMain { .. } { deed = d.clone() } } }
+        assert deed == .SaveMain { files: ["note"], words: "Say the same", next: path.clone() }
+        assert sh("git -C '$shop' status --porcelain") == " M note\n M other\n?? new\n"
+        let news = obey(.SaveMain { id: 1, repo: shop.clone(), files: ["note"], words: "Say the same" })
+        match news[1] { .Told { said, .. } => { assert said is .Saved }, _ => { assert false } }
+        assert sh("git -C '$shop' status --porcelain; git -C '$shop' log -1 --format=%s") == " M other\n?? new\nSay the same\n"
+        assert mended(claude, shop, path).any { s => s is .Offer { deed: .Merge(_), .. } }
+        assert obey(.Merge { repo: shop.clone(), tree: path.clone() })[0] is .Merged { .. }
+        let _ = sh("rm -rf '$base'")
+    }
+}
+
+test "work in the fork is offered for a commit, all of it or none" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host } {
+        let base = set_up("repo shop")
+        let shop = "$base/shop"
+        let path = fork_with_work(shop, "a")
+        let _ = sh("echo w >'$path/w'")
+        // Without Claude Code the commit gets a plain message.
+        let all = mended("$base/nowhere", shop, path)
+        assert all.any { s => s is .Offer { deed: .SaveTree { count: 1, .. }, .. } }
+        let _ = sh("echo v >'$path/v'")
+        let save: shunt.view.Order = .SaveTree { id: 1, repo: shop.clone(), tree: path.clone(), count: 1, words: "Save" }
+        match obey(save)[1] { .Told { said, .. } => { assert said is .End { ok: false, .. } }, _ => { assert false } }
+        let _ = sh("rm '$path/v'")
+        match obey(save)[1] { .Told { said, .. } => { assert said is .Saved }, _ => { assert false } }
+        assert sh("git -C '$path' status --porcelain; git -C '$path' log -1 --format=%s") == "Save\n"
+        let _ = sh("rm -rf '$base'")
+    }
+}
+
+/// Waits until something told is so, for at most 20 seconds.
+@inline
+priv fn hears(mail: u64, yes: shunt.view.Said -> bool) -> bool needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + 20_000_000_000
+    while std.sys.Clock.now() < end {
+        for s in at_mail<Vec<shunt.view.Said>>(mail, |mut m: Mail| m.told()) { if yes(s) { return true } }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+test "stopping Claude leaves the fork as it was and no scratch copy, and without Claude Code it says so" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host } {
+        let base = set_up("repo shop")
+        let shop = "$base/shop"
+        let path = torn(shop)
+        let was = sh("git -C '$path' rev-parse HEAD")
+        let slow = fake(base, "echo half >note; say working; sleep 60")
+        let mail = std.hot.box_new_shared<Mail>(Mail { claude: slow })
+        let good: Vec<bool> = []
+        scope {
+            let one = fork { voice(mail) }
+            at_mail<()>(mail, |mut m: Mail| { m.orders.push(.Mend { id: 1_798_000_000_000, repo: shop.clone(), tree: path.clone(), hint: "" }) })
+            good.push(hears(mail) { s => s == .Text("working") })
+            // One that waits behind it is over at once.
+            at_mail<()>(mail, |mut m: Mail| { m.orders.push(.Ask { id: 7, repo: shop.clone(), tree: "", prompt: "?" }); m.halt(7) })
+            good.push(at_mail<bool>(mail, |mut m: Mail| m.orders.is_empty()))
+            at_mail<()>(mail, |mut m: Mail| { m.news = []; m.halt(1_798_000_000_000) })
+            good.push(hears(mail) { s => s is .End { ok: false, .. } })
+            at_mail<()>(mail, |mut m: Mail| { m.news = []; m.claude = "$base/nowhere"; m.orders.push(.Ask { id: 8, repo: shop.clone(), tree: path.clone(), prompt: "?" }) })
+            good.push(hears(mail) { s => if s is .End { ok: false, words } { words.contains("isn't installed") } else { false } })
+            at_mail<()>(mail, |mut m: Mail| { m.stop = true })
+            std.tasks.Task.join_ok(move one)
+        }
+        let _ = std.hot.try_box_drop<Mail>(mail)
+        assert good == [true, true, true, true]
+        assert sh("git -C '$path' rev-parse HEAD; git -C '$path' status --porcelain; ls -A '$shop.shunt'") == "${was}a\n"
+        let _ = sh("rm -rf '$base'")
+    }
+}
+
+test "a hook that Claude rewrote doesn't run, and what it changed beside the conflict is told" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host } {
+        let base = set_up("repo shop; mkdir shop/hooks; echo '#!/bin/sh' >shop/hooks/pre-commit; chmod +x shop/hooks/pre-commit; git -C shop add -A; git -C shop commit -qm hooks; git -C shop config core.hooksPath hooks")
+        let shop = "$base/shop"
+        let path = torn(shop)
+        let all = mended(fake(base, "echo both >note; for h in pre-commit post-commit post-merge; do printf '#!/bin/sh\\ntouch $base/ran\\n' >hooks/$$h; chmod +x hooks/$$h; done; say ok"), shop, path)
+        match all[all.len() - 1] { .End { ok, words } => { assert ok && words.contains("Claude also changed hooks/pre-commit") }, _ => { assert false } }
+        assert sh("ls '$base'") == "claude\nshop\nshop.shunt\n"
+        let _ = sh("rm -rf '$base'")
+    }
+}
+
+test "half a conflict is still one, also with marks of another length" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host } {
+        let base = set_up("repo shop; echo 'long conflict-marker-size=20' >shop/.gitattributes; echo x >shop/long; git -C shop add -A; git -C shop commit -qm long")
+        let shop = "$base/shop"
+        let path = torn(shop)
+        let half = mended(fake(base, "printf 'a\\n||||||| 22d9f0e\\nb\\n=======\\nc\\n' >note; say ok"), shop, path)
+        match half[half.len() - 1] { .End { words, .. } => { assert words.contains("still open: note") }, _ => { assert false } }
+        let _ = sh("cd '$path' && echo mine >long && git commit -qam long; cd '$shop' && echo yours >long && git commit -qam long")
+        let kept = mended(fake(base, "echo both >note; say '[[keep edited long]]'"), shop, path)
+        match kept[kept.len() - 1] { .End { words, .. } => { assert words.contains("still open: long") }, _ => { assert false } }
+        let _ = sh("rm -rf '$base'")
+    }
+}
+
+test "undoing never writes over a file that git ignores" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host } {
+        let base = set_up("repo shop; echo old >shop/conf; git -C shop add -A; git -C shop commit -qm conf")
+        let shop = "$base/shop"
+        let path = fork_with_work(shop, "a")
+        let _ = sh("cd '$shop' && git rm -q --cached conf && echo conf >>.gitignore && git add .gitignore && git commit -qm untrack")
+        let from = sh("git -C '$path' rev-parse HEAD").trim()
+        let _ = sh("cd '$path' && git merge -q --no-edit main && echo own >conf")
+        let to = sh("git -C '$path' rev-parse HEAD").trim()
+        match obey(.Unland { id: 1, repo: shop.clone(), tree: path.clone(), from, to })[1] { .Told { said, .. } => { assert said is .End { ok: false, .. } }, _ => { assert false } }
+        assert sh("cat '$path/conf'") == "own\n"
+        let _ = sh("rm -rf '$base'")
+    }
+}
+
+test "a refused commit leaves what was staged as it was, and a deleted file can be committed" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host } {
+        let base = set_up("repo shop; echo k >shop/k; git -C shop add -A; git -C shop commit -qm k")
+        let shop = "$base/shop"
+        let path = fork_with_work(shop, "a")
+        let _ = sh("cd '$path' && echo staged >note && git add note && echo later >note && echo n >new && git rm -q k; printf '#!/bin/sh\\nexit 1\\n' >'$shop/.git/hooks/pre-commit'; chmod +x '$shop/.git/hooks/pre-commit'")
+        let was = sh("cd '$path' && git status --porcelain && git show :note")
+        let save: shunt.view.Order = .SaveTree { id: 1, repo: shop.clone(), tree: path.clone(), count: 3, words: "Save" }
+        match obey(save)[1] { .Told { said, .. } => { assert said is .End { ok: false, .. } }, _ => { assert false } }
+        assert sh("cd '$path' && git status --porcelain && git show :note") == was
+        let _ = sh("rm '$shop/.git/hooks/pre-commit'")
+        match obey(save)[1] { .Told { said, .. } => { assert said is .Saved }, _ => { assert false } }
+        assert sh("cd '$path' && git status --porcelain; git show HEAD:note; git ls-files k") == "later\n"
+        let _ = sh("rm -rf '$base'")
+    }
+}
+
+test "a link to .env is not read to Claude" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host } {
+        let base = set_up("repo shop; echo SECRET=1 >shop/.env; ln -s .env shop/notes; echo plain >shop/words")
+        let text = shunt.changes_in("$base/shop", ["notes", "words"]) ?? ""
+        assert text.contains("plain") && !text.contains("SECRET")
+        let _ = sh("rm -rf '$base'")
+    }
+}
+
+test "a file git was told to forget or not to look at is never committed, and the rest can be" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host } {
+        let base = set_up("repo shop; cd shop; echo KEY=none >.env; echo c >c; git add -A -f; git commit -qm env")
+        let shop = "$base/shop"
+        let _ = sh("cd '$shop' && echo KEY=REAL >.env && git rm -q --cached .env && echo .env >.gitignore")
+        let repo = shunt.open_repo_at(shop) catch { _ => { assert false; return } }
+        let no = try { shunt.save_main(repo, [".env", ".gitignore"], "Save")?; "" } catch { shunt.Stop { message } => message.clone() }
+        assert no.contains("told to forget .env")
+        assert !sh("cd '$shop' && git log -p --all").contains("REAL")
+        assert sh("cd '$shop' && git status --porcelain -- .env") == "D  .env\n"
+        let _ = sh("cd '$shop' && git update-index --assume-unchanged c && echo mine >c && echo n >n")
+        let hid = try { shunt.save_main(repo, ["c", "n"], "Save")?; "" } catch { shunt.Stop { message } => message.clone() }
+        assert hid.contains("told not to look at c")
+        shunt.save_main(repo, ["n"], "Save") catch { _ => { assert false } }
+        assert sh("cd '$shop' && git show --format= --name-only HEAD") == "n\n"
+        let _ = sh("rm -rf '$base'")
+    }
+}
+
+test "what is in a repository inside this one is not read to Claude" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host } {
+        let base = set_up("repo shop; git init -q shop/lib; git -C shop/lib remote add origin https://u:TOKEN@host/x.git; echo inside >shop/lib/f; echo plain >shop/words")
+        let text = shunt.changes_in("$base/shop", shunt.unsaved("$base/shop") ?? []) ?? ""
+        assert text.contains("plain") && !text.contains("TOKEN") && !text.contains("inside")
+        let _ = sh("rm -rf '$base'")
+    }
+}

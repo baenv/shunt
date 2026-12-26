@@ -1,0 +1,141 @@
+/// Coming in: the welcome while shunt looks for the repos. From marrow's `view/welcome.blood` (MIT).
+namespace shunt.view
+
+/// In frames: the drop lands, the name wells up, the words follow. It stays for `WELCOME` at least, and no longer than
+/// `PATIENCE`, as a slow disk or a folder on the network can take minutes. Then the vault shows what there is so far.
+const LANDS: u64 = 20
+const WELLED: u64 = 46
+const WELCOME: u64 = 92
+const PATIENCE: u64 = 900
+const LEAVES: u64 = 16
+
+/// Something can be shown, so it can be skipped.
+priv fn State.ready(s: State) -> bool { !s.looking || s.hearts.any({ h => h.stand is .Read && !h.trees.is_empty() }) }
+
+/// How much of what was found is read. More may be found yet, so it is never quite full before the end.
+priv fn State.read_share(s: State) -> f32 {
+    if !s.looking { return 1.0 }
+    let read = s.hearts.count({ h => !(h.stand is .Waiting) })
+    0.97 * read.to_f32() / (s.hearts.len() + 12).to_f32()
+}
+
+fn State.skip(mut s: State) { if s.welcome is .Some(_) && s.leaving == 0 && s.ready() { s.leaving = 1 } }
+
+/// `n` frames of the welcome, and of the vault that comes after it. False when both are over.
+fn State.greet(mut s: State, n: u64) -> bool {
+    if s.still { s.welcome = .None; s.came = LEAVES }
+    let f = s.welcome ?? { if s.came < LEAVES { s.came += n }; return s.came < LEAVES }
+    s.welcome = .Some(f + n)
+    if f >= WELLED {
+        let goal = s.read_share()
+        for _ in 0..n { if goal > s.filled { s.filled = std.num.min(s.filled + std.num.max((goal - s.filled) * 0.07, 0.004), goal) } }
+    }
+    if s.leaving > 0 { s.leaving += n } else if f >= WELCOME && (!s.looking && s.filled >= 1.0 || f >= PATIENCE) { s.leaving = 1 }
+    if s.leaving > LEAVES { s.welcome = .None; s.came = 0 }
+    true
+}
+
+/// What shunt is doing behind the welcome.
+fn State.greeting(s: State) -> str {
+    let repos = count(s.hearts.len(), "repo", "repos")
+    if !s.looking {
+        let held: u64 = 0
+        for h in s.hearts { held += h.held() }
+        return "$repos, ${count(held, "worktree holds work", "worktrees hold work")}"
+    }
+    if s.hearts.is_empty() { return "looking for your repos" }
+    "found $repos so far${if s.ready() { ". esc shows them" } else { "" }}"
+}
+
+/// Where the name bleeds: the foot of a letter as a share of its width, and how many frames after the others.
+const WOUNDS: [(f32, u64); 4] = [(0.253, 0), (0.519, 110), (0.784, 40), (0.915, 75)]
+/// How far above the line a run begins, in ems. Inside the foot, so that no gap shows.
+const FEET: f32 = 0.02
+/// A run of blood gathers for `GATHERS` frames, then lets go of its drop; the next starts after `DRIPS`.
+const DRIPS: u64 = 330
+const GATHERS: u64 = 84
+/// The box one is drawn in, in ems.
+const RUN_W: f32 = 0.4
+
+/// Blood out of the foot of a letter: it runs down as a thread with a bead at its end. Then the thread snaps, and the
+/// bead falls to `floor` and is spent there.
+priv fn trickle(mut v: ui.View<Msg>, t: u64, size: f32, floor: f32, p: Look) {
+    let (w, h) = (std.f32.ceil(size * RUN_W), std.f32.ceil(floor))
+    v.decorative()
+    v.col_rev("run", 1 | (t << 1) | ((size * 4.0).to_u64() << 12), ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        v.canvas_static("c", ui.Size { w, h }) { mut c =>
+            let grown = ease(t.to_f32() / GATHERS.to_f32())
+            let after = if t > GATHERS { (t - GATHERS).to_f32() } else { 0.0 }
+            let kept = 1.0 - ease(after / 13.0)
+            let long = size * 0.3 * grown * kept
+            let tip = if after > 0.0 { size * (0.3 + 0.0016 * after * after) } else { long }
+            let bead = size * 0.058 * (0.35 + 0.65 * grown) * (1.0 - ease((tip / floor - 0.75) / 0.25))
+            let step = std.num.max(h / 240.0, 0.5)
+            for i in 0..(h / step).to_u64() {
+                let y = (i.to_f32() + 0.5) * step
+                // The root is as wide as the foot and narrows to a thread, rough like the edge of the letter.
+                let root = if y < long { size * (0.012 + 0.075 * grown * kept * std.f32.exp(0.0 - y / (size * 0.05))) * (0.8 + 0.4 * mist(y * 0.9 + 3.0, size)) } else { 0.0 }
+                let off = y - (tip - bead)
+                let round = if off >= bead || off < 0.0 - bead * 2.6 { 0.0 }
+                    else if off >= 0.0 { std.f32.sqrt(bead * bead - off * off) }
+                    else { let k = 1.0 + off / (bead * 2.6); bead * k * std.f32.sqrt(k) }
+                let half = std.num.max(root, round)
+                if half < 0.2 { continue }
+                c.line(ui.canvas.Pt.new(w * 0.5 - half, y), ui.canvas.Pt.new(w * 0.5 + half, y), ui.canvas.StrokeStyle { width: step + 0.1, ink: p.accent })
+            }
+        }
+    }
+}
+
+fn welcome(mut v: ui.View<Msg>, s: State, now: u64, full: f32, tall: f32, p: Look) {
+    let size = std.num.clamp(full * 0.15, 96.0, 190.0)
+    let w = wide("SHUNT", size, MARK)
+    let x = std.f32.floor((full - w) * 0.5)
+    // The line the letters stand on, and the vein under them.
+    let foot = std.f32.floor(tall * 0.5 - 14.0)
+    let deep = foot + 40.0
+    let vw = std.num.min(full - 80.0, std.num.max(w * 1.35, 420.0))
+    let vx = std.f32.floor((full - vw) * 0.5)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Skip)
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .Skip)
+    let gone = 1.0 - ease(s.leaving.to_f32() / LEAVES.to_f32())
+    if s.ready() { hit(mut v, "skip the welcome", ui.Style { bg: .Some(ui.Color.clear()) }, .Skip) }
+    v.stack("welcome", ui.Box { h: .Fill, style: v.style(ui.Style { opacity: gone, transition: .Snap }) }) { mut v =>
+        v.decorative()
+        shown(mut v, "soak", ease(now.to_f32() / 60.0)) { mut v => stain(mut v, if full < 900.0 { 200.0 } else { 300.0 }, if full < 900.0 { 130.0 } else { 240.0 }, now, p) }
+        let under = deep + VEIN + 34.0
+        shown(mut v, "a", ease((now.to_f32() - LANDS.to_f32()) / 10.0)) { mut v =>
+            let words = "every repo on this Mac, and what it still "
+            let ww = wide(words, 15.0, TEXT)
+            let left = std.f32.floor((full - ww - stamp_wide("holds")) * 0.5)
+            say(mut v, "t", words, left, under, 15.0, TEXT, p.text)
+            shown(mut v, "s", ease((now.to_f32() - WELLED.to_f32()) / 10.0)) { mut v => stamp(mut v, "s", "holds", left + ww, under - 15.0, p.stamp, p) }
+        }
+        shown(mut v, "b", ease((now + 6).to_f32() / 12.0)) { mut v => say_mid(mut v, "t", s.greeting(), full * 0.5, under + 30.0, 12.0, TEXT, p.dim) }
+        // The name is there from the start, dry, until the blood fills it.
+        if now < WELLED { shown(mut v, "ghost", 0.16 * ease(now.to_f32() / 8.0)) { mut v => say(mut v, "t", "SHUNT", x, foot, size, MARK, p.accent) } }
+        // The drop falls into the U, and the name wells up out of it to both sides.
+        let mid = x + w * 0.5
+        if now < LANDS {
+            let t = now.to_f32() / LANDS.to_f32()
+            drop(mut v, "fall", mid, (foot - size * 0.35) * t * t, Drop { lit: true, dots: 8.2, pitch: std.num.min(size / 42.0, 3.2) }, p)
+            return
+        }
+        let struck = std.f32.exp(0.0 - (now - LANDS).to_f32() / 9.0)
+        let wet = 0.08 + 0.92 * ease((now - LANDS).to_f32() / (WELLED - LANDS).to_f32())
+        let half = std.f32.ceil(w * 0.5 * wet)
+        say(mut v, "name", "SHUNT", x, foot, size, MARK, p.accent)
+        let dry = w * 0.5 - half
+        if dry > 0.0 { for (k, at) in [(0u64, x - 2.0), (1, mid + half)] { block(mut v, "dry$k", at, foot - size * 0.95, dry + 6.0, size * 1.1, p.ground, .None) } }
+        if struck > 0.03 { drop(mut v, "ring", mid, foot - size * 0.35, Drop { lit: true, dots: 3.0 + 3.0 * struck, pitch: 6.4, hit: struck }, p) }
+        if now < WELLED { return }
+        let late = now - WELLED
+        for k in 0..WOUNDS.len() {
+            if late < WOUNDS[k].1 { continue }
+            let t = (late - WOUNDS[k].1) % DRIPS
+            if t >= GATHERS + 26 { continue }
+            put(mut v, "drip$k", x + w * WOUNDS[k].0 - size * RUN_W * 0.5, foot - size * FEET, size * RUN_W, deep + VEIN * 0.5 - foot) { mut v => trickle(mut v, t, size, deep + VEIN * 0.5 - foot, p) }
+        }
+        shown(mut v, "way", ease(late.to_f32() / 14.0)) { mut v => vein(mut v, "vein", vx, deep, vw, s.filled, now, false, p) }
+    }
+}

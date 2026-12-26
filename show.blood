@@ -1,0 +1,108 @@
+/// What `shunt` prints for a person to read. Pure.
+namespace shunt
+
+pub const USAGE: str = "usage: shunt <verb> [args]
+  new     make a fork: a worktree that starts with everything built (--skip, --copy)
+  ls      what each fork holds, and which can go (--size, --json)
+  map     every worktree as a web page: shunt map > map.html
+  merge   merge a fork into the main checkout, then remove it
+  done    remove a fork, unless work would be lost (--force)
+  clean   remove finished forks with nothing at risk (--dry-run)
+
+more:  shunt <verb> -h · shunt -V
+start: cd \"$$(shunt new NAME)\"
+"
+
+/// How to call one verb.
+pub fn usage_of(verb: str) -> str {
+    match verb {
+        "new" => "usage: shunt new NAME [--skip PATH]... [--copy]
+  NAME    the branch. made if it isn't there
+  --skip  leave out an ignored path, or every one with this name
+  --copy  copy in full if the disk can't share files",
+        "ls" => "usage: shunt ls [--size] [--json]
+  --size  also what comes back when each one goes
+  --json  every worktree with all the facts, for a program",
+        "map" => "usage: shunt map > map.html",
+        "merge" => "usage: shunt merge NAME
+  then runs what `git config shunt.build` says in the main checkout",
+        "done" => "usage: shunt done NAME [--force]
+  --force  remove it even with unsaved work or programs running in it",
+        "clean" => "usage: shunt clean [--dry-run]
+  --dry-run  only say which would go",
+        _ => USAGE.trim(),
+    }
+}
+
+const RED: str = "31"
+const AMBER: str = "33"
+const FAINT: str = "2"
+
+priv fn ink(text: str, code: str, colour: bool) -> str { if colour && !text.is_empty() { "\u{1b}[${code}m$text\u{1b}[0m" } else { text.clone() } }
+
+/// `1 commit`, `2 commits`.
+priv fn some_of(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+/// How much work is nowhere else.
+priv fn weight(f: ForkFacts) -> u64 { f.dirty + f.alone + f.only }
+
+/// The forks as `shunt ls` shows them, and the map's drawing in text: the main checkout is the
+/// heart, a full vessel runs to each fork that holds work, and a dotted one to each that can go.
+pub fn show_forks(facts: Facts, home: str, colour: bool) -> str {
+    let trunk = if facts.branch.is_empty() { "main" } else { facts.branch.clone() }
+    let forks: Vec<ForkFacts> = []
+    let others: u64 = 0
+    for f in facts.forks { if f.ours { forks.push(f.clone()) } else { others = others + 1 } }
+    forks.sort_by { a, b => if weight(a) == weight(b) { b.last.cmp(a.last) } else { weight(b).cmp(weight(a)) } }
+    let names: Vec<str> = []
+    let sizes: Vec<str> = []
+    let wide: u64 = 0
+    let room: u64 = 0
+    for f in forks {
+        let name = if f.branch.is_empty() { "${leaf(f.path)} (detached)" } else { f.branch.clone() }
+        let size = if f.own is .Some(n) { show_bytes(n) } else { "" }
+        wide = std.num.max(wide, std.text.str_width(name))
+        room = std.num.max(room, size.len())
+        names.push(name)
+        sizes.push(size)
+    }
+    let out = "${ink("♥", RED, colour)} ${facts.name}  ${ink(trunk, RED, colour)}  ${ink("forks in ../${leaf(home)}", FAINT, colour)}\n"
+    let free: u64 = 0
+    let back: u64 = 0
+    for i in 0..forks.len() {
+        let f = forks[i]
+        let gap = std.text.repeat(" ", wide - std.text.str_width(names[i]) + 2)
+        let size = if room > 0 { "${std.text.repeat(" ", room - sizes[i].len())}${sizes[i]}  " } else { "" }
+        let apart: Vec<str> = []
+        // Commits that stand on another branch too are safe, but the main checkout still lacks them.
+        if f.ahead > f.alone { apart.push("${f.ahead} ahead") }
+        if f.behind > 0 { apart.push("${f.behind} behind") }
+        let rest = std.text.join(apart, ", ")
+        if weight(f) == 0 {
+            if f.kept.is_empty() { free += 1; back += f.own ?? 0 }
+            let reason = if f.kept.is_empty() { "can go" } else { f.kept.clone() }
+            let line = "┊┄┄○ ${names[i]}$gap${size}$reason${if rest.is_empty() { "" } else { ", $rest" }}"
+            out = "$out${ink(line, FAINT, colour)}\n"
+            continue
+        }
+        let held: Vec<str> = []
+        if f.alone > 0 { held.push(some_of(f.alone, "commit")) }
+        if f.only > 0 { held.push(some_of(f.only, "ignored file")) }
+        let says: Vec<str> = []
+        if f.dirty > 0 { says.push(ink("${f.dirty} unsaved", AMBER, colour)) }
+        if !held.is_empty() { says.push(ink("${std.text.join(held, " and ")} only here", RED, colour)) }
+        if !rest.is_empty() { says.push(ink(rest, FAINT, colour)) }
+        out = "$out${ink("┣━━●", RED, colour)} ${names[i]}$gap$size${std.text.join(says, ", ")}\n"
+    }
+    if forks.is_empty() {
+        let more = if others > 0 { "\n${some_of(others, "worktree")} shunt didn't make: shunt map" } else { "" }
+        return "${out}no forks yet. make one: cd \"$$(shunt new NAME)\"$more\n"
+    }
+    let sum = "ok: ${some_of(forks.len(), "fork")}, ${if free == 0 { "none" } else { "$free" }} can go"
+    if back > 0 { sum = "$sum, ${show_bytes(back)} back" }
+    if others > 0 { sum = "$sum. ${some_of(others, "worktree")} shunt didn't make: shunt map" }
+    "$out$sum\n"
+}
+
+/// What a command did: the first line says it, the rest stands under it.
+pub fn show_done(lines: Vec<str>) -> str { "ok: ${std.text.join(lines, "\n  ")}" }

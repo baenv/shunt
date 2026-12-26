@@ -1,0 +1,108 @@
+/// What git prints, read into values. Pure: no file system and no processes.
+namespace shunt
+
+/// One entry of `git worktree list --porcelain -z`.
+@derive(Eq, std.Show)
+pub struct Worktree {
+    pub path: str
+    pub head: str = ""
+    /// The short branch name, empty when HEAD is detached.
+    pub branch: str = ""
+    pub bare: bool = false
+    pub locked: bool = false
+}
+
+/// Whether its branch has a commit. Until then git gives a head of zeros, which no other command takes.
+pub fn Worktree.begun(w: Worktree) -> bool { !w.head.replace("0", "").is_empty() }
+
+/// Splits NUL-separated output. The empty piece after the last NUL is dropped, empty pieces
+/// inside it are kept, as they end a worktree's record.
+pub fn split_nul(text: str) -> Vec<str> {
+    let parts = text.split("\0")
+    if parts.len() > 0 && parts[parts.len() - 1].is_empty() { let _ = parts.pop() catch { NotFound => "" } }
+    parts
+}
+
+/// Reads `git worktree list --porcelain -z`. The main checkout comes first.
+pub fn parse_worktrees(text: str) -> Vec<Worktree> {
+    let out: Vec<Worktree> = []
+    let now: Option<Worktree> = .None
+    for field in split_nul(text) {
+        if field.starts_with("worktree ") {
+            if std.mem.take(mut now) is .Some(done) { out.push(done) }
+            now = .Some(Worktree { path: field[9..field.len()].clone() })
+        } else if std.mem.take(mut now) is .Some(w) {
+            if field.starts_with("HEAD ") { w.head = field[5..field.len()].clone() }
+            if field.starts_with("branch refs/heads/") { w.branch = field[18..field.len()].clone() }
+            if field == "bare" { w.bare = true }
+            if field == "locked" || field.starts_with("locked ") { w.locked = true }
+            now = .Some(w)
+        }
+    }
+    if now is .Some(done) { out.push(done) }
+    out
+}
+
+/// The folder name for a branch: `fix/login` becomes `fix-login`.
+pub fn folder_of(branch: str) -> str { branch.replace("/", "-") }
+
+/// Whether `path` is `dir` or lies inside it.
+pub fn is_within(path: str, dir: str) -> bool { path == dir || path.starts_with("$dir/") }
+
+/// The last part of a relative path.
+pub fn leaf(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+
+/// Whether a git-ignored file holds settings a person may have typed in this fork.
+pub fn is_settings(path: str) -> bool { leaf(path).starts_with(".env") }
+
+/// Folders a tool fills by itself and can fill again. Others say so with a CACHEDIR.TAG in them.
+const REBUILT: Vec<str> = ["node_modules", "target", "dist", "__pycache__", ".next", ".turbo", ".gradle", ".parcel-cache", ".blood"]
+
+/// Whether what's named `name` can be made again: by custom, or as `more` says, from `git config shunt.rebuilt`.
+pub fn is_rebuilt(name: str, more: Vec<str>) -> bool {
+    REBUILT.contains(name) || more.contains(name) || name == ".DS_Store" || name.ends_with(".log") || name.ends_with(".pyc")
+}
+
+/// The first three of `names`, and how many more there are.
+pub fn show_some(names: Vec<str>) -> str {
+    let some: Vec<str> = []
+    for i in 0..std.num.min(names.len(), 3) { some.push(names[i].clone()) }
+    let rest = names.len() - some.len()
+    if rest > 0 { some.push("$rest more") }
+    std.text.join(some, ", ")
+}
+
+/// Milliseconds as text: `840 ms`, `2.3 s`.
+pub fn show_ms(ms: u64) -> str {
+    if ms < 1000 { "$ms ms" } else { "${ms / 1000}.${ms % 1000 / 100} s" }
+}
+
+/// Regular files in `git ls-files -s -z` or `git ls-tree -r -z`, as `MODE HASH\tPATH`, so that a
+/// file which is the same in both gives the same text. Links, submodules and conflicts are left out.
+pub fn parse_files(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in split_nul(text) {
+        let tab = line.find("\t") catch { NotFound => continue }
+        let head = line[0..tab].clone()
+        let words = head.split(" ")
+        if words.len() != 3 || !words[0].starts_with("100") { continue }
+        // The index says MODE HASH STAGE, a commit says MODE blob HASH.
+        let hash = if words[1] == "blob" { words[2].clone() } else if words[2] == "0" { words[1].clone() } else { continue }
+        out.push("${words[0]} $hash${line[tab..line.len()]}")
+    }
+    out
+}
+
+/// What differs between two prints, each line `STATE\tPATH`, by path and named once.
+pub fn changed_since(before: Vec<str>, now: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in before { if !now.contains(line) { add_path(mut out, line) } }
+    for line in now { if !before.contains(line) { add_path(mut out, line) } }
+    out.sort()
+    out
+}
+
+priv fn add_path(mut out: Vec<str>, line: str) {
+    let path = line[(line.find("\t") ?? 0) + 1..line.len()].clone()
+    if !out.contains(path) { out.push(path) }
+}

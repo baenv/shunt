@@ -1,0 +1,420 @@
+namespace shunt.view
+
+const NOW: u64 = 1_798_100_000
+
+/// The sample's window, drawn once, with less motion.
+struct Seat { s: State, w: ui.Scene<Msg> }
+
+priv fn seat(w: f32, h: f32) -> Seat {
+    let q = Seat { s: sample(NOW), w: ui.Scene.open<Msg>(4096, w, h) }
+    // The light of a heart takes seconds to work out here, and only the pictures in `shots` need it.
+    q.s.still = true
+    q.draw()
+    q
+}
+priv fn Seat.draw(mut q: Seat) { let sh = ui.FakeShell {}; q.w.invalidate(); let _ = q.w.step_with(q.s, mut sh, ui.OutlineText {}, draw) }
+priv fn Seat.go(mut q: Seat, move m: Msg) { ui.dispatch_with(mut q.w, mut q.s, move m, draw, on) }
+priv fn Seat.key(mut q: Seat, k: ui.KeyIn) { q.draw(); q.w.input_with(mut q.s, .Key { key: k }, draw, on) }
+/// Goes into the first repo that has a worktree for which `yes`, all the way.
+@inline
+priv fn Seat.enter(mut q: Seat, yes: Tree -> bool) -> Tree {
+    for h in q.s.hearts { for t in h.trees { if yes(t) {
+        let (path, got) = (h.path.clone(), t.clone())
+        q.go(.Into(path))
+        q.go(.Pick(got.path.clone()))
+        q.s.out = []
+        return got
+    } } }
+    Tree { path: "", branch: "", why: .Holds }
+}
+
+/// Opens every page with its first two panels and their questions.
+priv fn tour(w: f32, h: f32) {
+    let q = seat(w, h)
+    let paths = [h.path.clone() for h in q.s.hearts]
+    for p in paths {
+        q.go(.Into(p.clone()))
+        q.draw()
+        let trees = [t.path.clone() for t in q.s.hearts[q.s.index(p) ?? 0].trees]
+        for i in 0..std.num.min(trees.len(), 2) { q.go(.Pick(trees[i].clone())); q.go(.Remove); q.draw() }
+        while q.s.repo is .Some(_) { q.go(.Close) }
+    }
+}
+
+test "every page draws in the first window" { tour(1240.0, 800.0) }
+test "every page draws in the smallest window" { tour(720.0, 520.0) }
+
+test "going in takes at most 900 ms, back at most 500, and less motion takes none" {
+    assert THERE * 16 <= 900 && HOME * 16 <= 500
+    let q = seat(1240.0, 800.0)
+    q.go(.Into(q.s.hearts[0].path.clone()))
+    assert q.s.trip is .None && q.s.inside() == 1.0
+    q.go(.Close)
+    assert q.s.repo is .None
+}
+
+test "esc closes the top layer and only that" {
+    let q = seat(1240.0, 800.0)
+    let _ = q.enter({ t => t.can_go() })
+    q.go(.Sweep)
+    q.go(.Pick(q.s.hearts[q.s.page() ?? 0].trees[0].path.clone()))
+    q.key(.Escape)
+    assert q.s.chosen is .None && q.s.repo is .Some(_)
+    q.go(.Name)
+    q.key(.Escape)
+    assert q.s.naming is .None && q.s.repo is .Some(_)
+    q.key(.Escape)
+    assert q.s.repo is .None
+}
+
+test "what can go goes without a question, and a second press does nothing" {
+    let q = seat(1240.0, 800.0)
+    let t = q.enter({ t => t.can_go() })
+    q.go(.Remove)
+    q.go(.Remove)
+    assert q.s.out.len() == 1 && q.s.out[0] is .Remove { seen: .None, .. }
+    assert q.s.work(t.path) == "removing"
+}
+
+test "work is only removed after a question, with the print of what was shown" {
+    let q = seat(1240.0, 800.0)
+    let t = q.enter({ t => t.dirty > 0 })
+    let repo = q.s.repo.clone() ?? ""
+    q.go(.Remove)
+    assert q.s.out.len() == 1 && q.s.out[0] is .Weigh { .. }
+    // Sure means nothing before the question is there.
+    q.go(.Sure)
+    assert q.s.out.len() == 1
+    q.s.hear(.Weighed { repo, tree: t.clone(), print: ["p1"], changed: "" })
+    q.go(.Sure)
+    match q.s.out[1] { .Remove { seen, .. } => { assert seen == .Some(["p1"]) }, _ => { assert false } }
+}
+
+test "a question that arrives late doesn't open on another worktree" {
+    let q = seat(1240.0, 800.0)
+    let t = q.enter({ t => t.dirty > 0 })
+    let repo = q.s.repo.clone() ?? ""
+    q.go(.Remove)
+    q.go(.Close)
+    q.s.hear(.Weighed { repo, tree: t.clone(), print: ["p1"], changed: "" })
+    assert q.s.ask is .Nothing
+}
+
+test "a search keeps what fits and is forgotten on esc" {
+    let q = seat(1240.0, 800.0)
+    q.go(.Find("zzzz"))
+    q.draw()
+    assert !q.s.hearts.any { h => q.s.fits(h) }
+    q.go(.Find(q.s.hearts[0].name.clone()))
+    assert q.s.fits(q.s.hearts[0])
+    q.go(.Close)
+    assert q.s.find.is_empty()
+}
+
+test "a worktree that goes outside closes its panel and says so" {
+    let q = seat(1240.0, 800.0)
+    let t = q.enter({ t => t.can_go() })
+    let i = q.s.page() ?? 0
+    let trees = [x.clone() for x in q.s.hearts[i].trees if x.path != t.path]
+    q.s.hear(.Read { path: q.s.hearts[i].path.clone(), into: "main", trees, here: [], far: [] })
+    assert q.s.chosen is .None && q.s.said is .Some(_)
+}
+
+test "a repo that went leaves, but never from under its open page" {
+    let q = seat(1240.0, 800.0)
+    let (a, b) = (q.s.hearts[0].path.clone(), q.s.hearts[1].path.clone())
+    q.go(.Into(a.clone()))
+    q.s.hear(.Gone(a.clone()))
+    q.s.hear(.Gone(b.clone()))
+    assert q.s.index(a) is .Some(_) && q.s.index(b) is .None
+}
+
+test "turning round on the way goes on from where it is" {
+    let q = seat(1240.0, 800.0)
+    q.s.still = false
+    q.go(.Into(q.s.hearts[0].path.clone()))
+    q.s.trip = .Some(Trip { at: THERE / 2 })
+    q.draw()
+    let was = q.s.inside()
+    q.go(.Close)
+    let now = q.s.inside()
+    assert now > was - 0.05 && now < was + 0.05
+}
+
+/// The id of the latest request.
+priv fn Seat.last(q: Seat) -> u64 { q.s.jobs[q.s.jobs.len() - 1].id }
+
+test "what Claude suggests is a button, and nothing happens before a press" {
+    let q = seat(1240.0, 800.0)
+    let t = q.enter({ t => t.ahead > 0 && t.dirty == 0 })
+    q.go(.Draft("merge this?"))
+    q.go(.Send)
+    assert q.s.out.len() == 1 && q.s.out[0] is .Ask { .. } && q.s.draft.is_empty()
+    let id = q.last()
+    q.s.hear(.Told { id, said: .Start })
+    q.s.hear(.Told { id, said: .Text("it's ready.\n[[merge ${t.name()}]]\n[[merge no-such]]\n[[format disk]]") })
+    q.s.hear(.Told { id, said: .End { ok: true, words: "" } })
+    q.draw()
+    assert q.s.jobs[0].answer == "it's ready." && q.s.jobs[0].offers.len() == 1 && q.s.out.len() == 1
+    q.go(.Take(id, 0))
+    q.go(.Take(id, 0))
+    assert q.s.out.len() == 2 && q.s.out[1] is .Merge { .. }
+}
+
+test "a removal that Claude suggests asks the same question as the panel" {
+    let q = seat(1240.0, 800.0)
+    let t = q.enter({ t => t.dirty > 0 })
+    q.go(.Draft("away with it"))
+    q.go(.Send)
+    let id = q.last()
+    q.s.hear(.Told { id, said: .Text("[[remove ${t.name()}]]") })
+    q.s.hear(.Told { id, said: .End { ok: true, words: "" } })
+    q.go(.Take(id, 0))
+    assert q.s.out.len() == 2 && q.s.out[1] is .Weigh { .. }
+}
+
+test "resolving keeps the worktree busy until the app lets go, also when it's stopped" {
+    let q = seat(1240.0, 800.0)
+    let t = q.enter({ t => t.ahead > 0 && t.dirty == 0 })
+    q.go(.Resolve)
+    q.go(.Resolve)
+    q.go(.Merge)
+    assert q.s.out.len() == 1 && q.s.out[0] is .Mend { .. } && q.s.work(t.path) == "resolving"
+    let id = q.last()
+    q.s.hear(.Told { id, said: .Start })
+    q.go(.Stop(id))
+    assert q.s.out[1] == .Halt(id) && q.s.work(t.path) == "resolving"
+    q.s.hear(.Told { id, said: .End { ok: false, words: "" } })
+    assert q.s.work(t.path).is_empty() && q.s.jobs[0].stage is .Stopped && q.s.jobs[0].offers.is_empty()
+}
+
+test "files in the way are committed by a press, and then it goes on by itself" {
+    let q = seat(1240.0, 800.0)
+    let t = q.enter({ t => t.ahead > 0 && t.dirty == 0 })
+    q.go(.Resolve)
+    let id = q.last()
+    q.s.hear(.Told { id, said: .Offer { label: "commit it", deed: .SaveMain { files: ["a"], words: "Save", next: t.path.clone() } } })
+    q.s.hear(.Told { id, said: .End { ok: true, words: "" } })
+    q.go(.Take(id, 0))
+    assert q.s.out[1] is .SaveMain { .. }
+    q.s.hear(.Told { id: q.last(), said: .Saved })
+    assert q.s.out[2] is .Mend { .. } && q.s.work(t.path) == "resolving"
+}
+
+test "what nobody can name the loss of can't be removed, and the panel says why" {
+    let q = seat(1240.0, 800.0)
+    let t = q.enter({ t => t.dirty > 0 })
+    let i = q.s.page() ?? 0
+    let k = q.s.open() ?? 0
+    q.s.hearts[i].trees[k].bars = "it's locked"
+    q.go(.Remove)
+    assert q.s.out.is_empty() && q.s.no.contains("it's locked") && q.s.work(t.path).is_empty()
+}
+
+test "a refusal stays in the panel until nothing is in the way" {
+    let q = seat(1240.0, 800.0)
+    let t = q.enter({ t => t.ahead > 0 && t.dirty == 0 })
+    let repo = q.s.repo.clone() ?? ""
+    q.go(.Merge)
+    q.s.hear(.Refused { repo, tree: t.path.clone(), lines: ["not merged.", "files in the way"], fix: true })
+    q.go(.Resolve)
+    q.s.hear(.Told { id: q.last(), said: .Text("[[ask which? | 24 | 48]]") })
+    q.s.hear(.Told { id: q.last(), said: .End { ok: true, words: "" } })
+    // Neither answer is painted as the right one.
+    assert q.s.fix && !q.s.no.is_empty() && !q.s.leads()
+    q.draw()
+    q.go(.Resolve)
+    q.s.hear(.Told { id: q.last(), said: .Offer { label: "merge", deed: .Merge(t.path.clone()) } })
+    q.s.hear(.Told { id: q.last(), said: .End { ok: true, words: "" } })
+    assert !q.s.fix && q.s.no.is_empty() && q.s.leads()
+    q.draw()
+}
+
+test "what failed can be asked again with a press" {
+    let q = seat(1240.0, 800.0)
+    let _ = q.enter({ t => t.ahead > 0 })
+    q.go(.Draft("ready?"))
+    q.go(.Send)
+    let id = q.last()
+    q.s.hear(.Told { id, said: .End { ok: false, words: "it isn't installed. see: $SITE" } })
+    q.draw()
+    q.go(.Take(id, 0))
+    q.go(.Take(id, 1))
+    assert q.s.out[1] == .Copy("https://$SITE") && q.s.out[2] is .Ask { .. } && q.s.jobs[1].words == "ready?"
+}
+
+test "a button of another repo's answer goes to that repo first" {
+    let q = seat(1240.0, 800.0)
+    let t = q.enter({ t => t.ahead > 0 && t.dirty == 0 })
+    let home = q.s.repo.clone() ?? ""
+    let other = [h.path.clone() for h in q.s.hearts if h.path != home][0].clone()
+    q.go(.Resolve)
+    let id = q.last()
+    q.s.hear(.Told { id, said: .Offer { label: "merge", deed: .Merge(t.path.clone()) } })
+    q.s.hear(.Told { id, said: .End { ok: true, words: "" } })
+    q.go(.Into(other))
+    q.go(.Take(id, 0))
+    assert q.s.repo == .Some(home) && !q.s.jobs[0].used
+    q.go(.Take(id, 0))
+    assert q.s.work(t.path) == "merging"
+}
+
+test "Vietnamese gets a face that has all its letters" {
+    assert far("mất") && far("người") && far("cơ") && !far("là") && !far("đó") && !far("main")
+}
+
+test "the wheel over the answers scrolls them and not the page behind" {
+    let q = seat(1240.0, 800.0)
+    for k in 0..9u64 { q.go(.Draft("question $k")); q.go(.Send) }
+    q.draw()
+    let said = ui.Id.root()
+    for k in ["root", "talk", "in", "all", "sheet", "in", "said"] { said = said.child(k) }
+    q.w.input_with(mut q.s, .Wheel { x: 300.0, y: 650.0, dy: 40.0 }, draw, on)
+    assert q.w.scroll_of(said) > 0.0 && q.s.scroll == 0.0
+    // At their end it doesn't go on to the page either.
+    for _ in 0..30u64 { q.w.input_with(mut q.s, .Wheel { x: 300.0, y: 650.0, dy: 40.0 }, draw, on) }
+    assert q.s.scroll == 0.0
+}
+
+test "the wheel moves the vault from everywhere on it, also over a heart" {
+    let q = seat(1240.0, 520.0)
+    for y in [30.0f32, 100.0, 200.0, 300.0, 420.0] { for x in [100.0f32, 345.0, 480.0, 700.0, 1000.0] {
+        q.s.scroll = 0.0
+        q.w.input_with(mut q.s, .Wheel { x, y, dy: 40.0 }, draw, on)
+        assert q.s.scroll == 40.0
+    } }
+}
+
+test "the wheel moves the list of worktrees from over a row" {
+    let q = seat(1240.0, 520.0)
+    let (n, path): (u64, str) = (0, "")
+    for h in q.s.hearts { if h.trees.len() > n { n = h.trees.len(); path = h.path.clone() } }
+    let i = q.s.index(path) ?? 0
+    for k in 0..8u64 { let more = q.s.hearts[i].trees[0].clone(); more.path = "${more.path}-$k"; q.s.hearts[i].trees.push(more) }
+    q.go(.Into(path))
+    q.draw()
+    let g = sheet(q.s, q.s.page() ?? 0, 1240.0, q.s.page_high(1240.0, 520.0))
+    assert g.rows > g.fit
+    q.w.input_with(mut q.s, .Wheel { x: g.list + 120.0, y: g.y(0), dy: 50.0 }, draw, on)
+    assert q.s.first == 1
+}
+
+test "esc closes the answers before the panel" {
+    let q = seat(1240.0, 800.0)
+    let _ = q.enter({ t => t.ahead > 0 })
+    q.go(.Draft("hello"))
+    q.go(.Send)
+    q.key(.Escape)
+    assert !q.s.talking && q.s.chosen is .Some(_)
+    q.key(.Escape)
+    assert q.s.chosen is .None && q.s.repo is .Some(_)
+}
+
+test "nothing lies over the buttons of the panel, however low the page is" {
+    for w in [1240.0f32, 720.0] { for h in [800.0f32, 760.0, 720.0, 640.0, 520.0] { for asks in [false, true] {
+        let q = seat(w, h)
+        let _ = q.enter({ t => t.ahead > 0 && t.dirty == 0 })
+        q.s.no = ["not merged. nothing was changed.", "main has changes that aren't committed in 5 files the merge needs: CLAUDE.md, video/scripts/voice.mjs, PROGRESS.md, docs/how-it-works.md, src/components/checkout/address-form.tsx"]
+        q.s.fix = true
+        if asks { q.go(.Resolve) }
+        q.draw()
+        let panel = ui.Id.root().child("root").child("page").child("panel").child("in")
+        let term = q.w.rect_of(panel.child("term").child("in")) ?? { assert false; return }
+        let page = q.s.page_high(w, h)
+        assert term.y + term.h <= page
+        let under = q.w.rect_of(panel.child("wuncommitted").child("t"))
+        if h == 800.0 { assert under is .Some(_) }
+        if under is .Some(r) { assert r.y >= term.y + term.h && r.y + r.h <= q.s.seen(w, h) }
+        if q.w.rect_of(panel.child("path").child("t")) is .Some(r) { assert r.y >= term.y + term.h }
+        if q.w.rect_of(panel.child("footline").child("in")) is .Some(r) { assert r.y >= term.y + term.h }
+    } } }
+}
+
+test "in a low window the page ends where the answers begin" {
+    let q = seat(960.0, 540.0)
+    let _ = q.enter({ t => t.ahead > 0 })
+    q.go(.Draft("hello"))
+    q.go(.Send)
+    q.draw()
+    let r = q.w.rect_of(ui.Id.root().child("root").child("page")) ?? { assert false; return }
+    assert q.s.page_high(960.0, 540.0) > q.s.seen(960.0, 540.0)
+    assert r.y + r.h <= q.s.seen(960.0, 540.0)
+}
+
+test "a request at work fills a vein, and is drawn at every frame" {
+    let q = seat(1240.0, 800.0)
+    q.s.still = false
+    let _ = q.enter({ t => t.ahead > 0 })
+    q.go(.Draft("hello"))
+    q.go(.Send)
+    let id = q.last()
+    q.s.hear(.Told { id, said: .Start })
+    let was: f32 = 0.0
+    for k in 0..12u64 {
+        if k % 4 == 0 { q.s.hear(.Told { id, said: .Step("reading a") }) }
+        q.go(.Frame)
+        assert q.s.stride == 1 && q.s.jobs[0].flow > was && q.s.jobs[0].flow < 1.0
+        was = q.s.jobs[0].flow
+    }
+    q.s.hear(.Told { id, said: .End { ok: true, words: "" } })
+    let tick = q.s.jobs[0].tick
+    q.go(.Frame)
+    assert q.s.jobs[0].tick == tick
+}
+
+test "what moves keeps its speed when frames come late" {
+    let q = seat(1240.0, 800.0)
+    q.s.still = false
+    // 50 frames of 40 ms are 2 seconds, as 125 of 16 ms are.
+    let from = q.s.beat
+    for k in 1..52u64 { q.s.keep_time(k * 40_000_000); q.go(.Frame) }
+    let gone = q.s.beat - from
+    assert gone >= 124 && gone <= 128
+    // After a long wait it doesn't leap.
+    let then = q.s.beat
+    q.s.keep_time(60_000_000_000)
+    q.go(.Frame)
+    assert q.s.beat - then <= CATCH
+}
+
+test "the welcome stays while it looks, can be skipped once there is something, and doesn't wait for ever" {
+    let all = sample(NOW).hearts
+    // Nothing found: esc does nothing, and it goes by itself in the end.
+    let q = seat(1240.0, 800.0)
+    q.s = State { looking: true, welcome: .Some(0) }
+    for _ in 0..WELCOME + 40 { q.go(.Frame) }
+    q.key(.Escape)
+    assert q.s.welcome is .Some(_) && q.s.leaving == 0 && q.s.greeting() == "looking for your repos"
+    for _ in 0..PATIENCE { q.go(.Frame) }
+    assert q.s.welcome is .None
+    // Something found: esc goes on to it.
+    q.s = State { looking: true, welcome: .Some(0), hearts: [h.clone() for h in all] }
+    for _ in 0..WELCOME + 40 { q.go(.Frame) }
+    assert q.s.welcome is .Some(_) && q.s.leaving == 0 && q.s.filled < 1.0
+    q.key(.Escape)
+    for _ in 0..LEAVES * 2 + 4 { q.go(.Frame) }
+    assert q.s.welcome is .None && q.s.came >= LEAVES && q.s.looking
+    // All read: it goes by itself, with a full vein.
+    q.s = State { looking: false, looked: NOW, wall: NOW, welcome: .Some(0), hearts: [h.clone() for h in all] }
+    let k: u64 = 0
+    while q.s.welcome is .Some(_) { q.go(.Frame); k += 1; assert k < 260 }
+    assert k > WELCOME && q.s.filled == 1.0
+    // With less motion there is none.
+    q.s = State { looking: true, still: true, welcome: .Some(0) }
+    q.go(.Frame)
+    assert q.s.welcome is .None
+}
+
+test "a program alone gets a question with the print that named it" {
+    let q = seat(1240.0, 800.0)
+    let t = q.enter({ t => t.can_go() })
+    let repo = q.s.repo.clone() ?? ""
+    t.why = .Holds
+    t.busy = "sleep (42) is running in it"
+    q.s.hear(.Weighed { repo, tree: t.clone(), print: ["running\t sleep (42)"], changed: "" })
+    assert !t.holds() && !t.can_go()
+    assert q.s.ask is .Lose { .. }
+    q.draw()
+    q.go(.Sure)
+    match q.s.out[0] { .Remove { seen, .. } => { assert seen == .Some(["running\t sleep (42)"]) }, _ => { assert false } }
+}

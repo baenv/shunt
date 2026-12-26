@@ -1,0 +1,335 @@
+namespace shunt
+
+/// Whether main took all of the branch's work, now or, with `history`, at some point without undoing it since.
+/// Any git error, and a git too old for this, means no.
+fn landed(repo: Repo, w: Worktree, history: bool) -> bool needs { std.sys.Process, std.sys.Fs } {
+    took_all(repo.main, repo.all[0].head, w.head, history) ?? false
+}
+
+/// A commit on main's own line.
+priv struct Point { id: str, tree: str, title: str = "" }
+/// What happened to a file between two commits: git's letter for it, and its contents before and after.
+priv struct Change { path: str, how: str, was: str, now: str }
+
+/// Two questions, both answered by git's own merge, which never touches a file:
+/// - Does merging the branch into main change nothing? Then all of the branch's work is there.
+/// - Does it change something even where main wins every conflict? Then some of it isn't.
+/// In between, main has other text where the branch changed something. Its history says why.
+priv fn took_all(dir: str, main: str, head: str, history: bool) -> bool needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let read = git(dir, ["rev-parse", "--path-format=absolute", "--git-path", "info/attributes", "$main^{tree}", "$main...$head"])?.lines()
+    // With several merge bases none of them alone tells what the branch changed.
+    if read.len() != 5 || !read[4].starts_with("^") { return false }
+    let base = read[4][1..read[4].len()].clone()
+    let work = file_changes(dir, base, head)?
+    let files = [c.path.clone() for c in work]
+    if files.is_empty() { return false }
+    let since = file_changes(dir, head, main)?
+    // What the branch deleted, back under any name.
+    if since.any({ c => c.how == "A" && work.any({ w => w.how == "D" && w.was == c.now }) && !work.any({ w => w.how == "A" && w.now == c.now }) }) { return false }
+    let now: Vec<Point> = [Point { id: main.clone(), tree: read[1].clone() }]
+    // The repository's own attributes win over even an empty attribute source, and a merge driver can drop work.
+    let rules = if exists(read[0])? { std.sys.Fs.read_text(read[0]) ?? "merge" } else { "" }
+    if !rules.contains("merge") && !rules.contains("binary") {
+        // Empty from a git too old to be asked.
+        let all = unchanged(dir, base, head, now, []) ?? []
+        if !all.is_empty() {
+            if all[0] { return unchanged(dir, base, head, now, MOVES)?[0] }
+            if !history { return false }
+            // A file that has moved since is missing too, so that alone says nothing.
+            let moved = since.any({ c => c.how == "D" && files.contains(c.path) })
+            if !moved && !unchanged(dir, base, head, now, ["-Xours"])?[0] { return false }
+            return took_before(dir, base, main, head, files, moved, !moved && !(work.any({ w => w.how == "D" }) && work.any({ w => w.how == "A" })))?
+        }
+    }
+    !since.any({ c => files.contains(c.path) })
+}
+
+/// Whether a commit of main had all of it, and nothing after that took any of it back. Files are kept `apart` if neither
+/// side moved one, else it would have another name in each patch.
+priv fn took_before(dir: str, base: str, main: str, head: str, files: Vec<str>, moved: bool, apart: bool) -> bool needs { std.sys.Process } fails { Stop } {
+    // Only main's own line. What a merge dropped from another branch was never in main.
+    let args: Vec<str> = ["--literal-pathspecs", "log", "-z", "--no-follow", "--no-show-signature", "--no-color", "--first-parent", "--diff-merges=first-parent", "--no-renames", "--ignore-submodules=none", "--no-patch", "--format=%H %T %s", "-$REACH", "$base..$main", "--"]
+    for path in files { args.push(path.clone()) }
+    let raw = split_nul(git(dir, args)?)
+    let past: Vec<Point> = []
+    for line in raw {
+        let ids = line.split(" ")
+        if ids.len() < 3 { return false }
+        past.push(Point { id: ids[0].clone(), tree: ids[1].clone(), title: std.text.ascii_lower_str(line[ids[0].len() + ids[1].len() + 2..line.len()].clone()) })
+    }
+    // Further back we'd miss both a revert's target and what main had before.
+    if past.is_empty() || past.len() == REACH { return false }
+    let patch = ["-p", "-U0", "-a", "--inter-hunk-context=0", "--diff-algorithm=myers", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=none", "--submodule=short", "--src-prefix=a/", "--dst-prefix=a/", "--output-indicator-new=+", "--output-indicator-old=-"]
+    let asked: Vec<str> = ["diff-tree", "-r", "--no-renames"]
+    for a in patch { asked.push(a.clone()) }
+    let undo = asked.slice(0, asked.len())
+    asked.append_move([base.clone(), head.clone()])
+    undo.append_move([head.clone(), base.clone()])
+    let work = git(dir, asked)?
+    let likely = with_line(dir, longest_added(work), past, files)?
+    if likely.is_empty() { return false }
+    let all = unchanged(dir, base, head, likely, [])?
+    let at = all.find_index({ yes => yes }) ?? return false
+    if !unchanged(dir, base, head, likely.slice(at, at + 1), MOVES)?[0] { return false }
+    let took = likely[at].id.clone()
+    // A revert names what it takes back by id, or on GitHub by title. That can be any part of the work.
+    let until = past.find_index({ p => p.id == took }) ?? return false
+    for said in split_nul(git(dir, ["log", "--no-show-signature", "--no-color", "--no-patch", "--format=%B%x00", "-i", "--grep=revert", "$took..$main"])?) {
+        let text = std.text.ascii_lower_str(said)
+        if past.slice(until, past.len()).any({ p => text.contains(p.id[0..7]) || text.contains("revert \"${p.title}\"") }) { return false }
+    }
+    // One that went and came back shows up in the patches as deleted.
+    let paths = files.slice(0, files.len())
+    if moved {
+        let raw = git(dir, ["log", "--reverse", "--raw", "-z", "--no-abbrev", "--no-renames", "--ignore-submodules=none", "--no-follow", "--no-show-signature", "--no-color", "--first-parent", "--diff-merges=first-parent", "--format=%x00", "$took..$main"])?
+        paths = names_since(split_nul(raw), files) ?? return false
+    }
+    let asked: Vec<str> = ["--literal-pathspecs", "log", "--reverse", "--format=commit %H", "--no-follow", "--no-show-signature", "--first-parent", "--diff-merges=first-parent", "-M100%"]
+    for a in patch { asked.push(a.clone()) }
+    asked.push("${past[past.len() - 1].id}^..$main")
+    asked.push("--")
+    for path in paths { asked.push(path.clone()) }
+    // No line of a patch starts with a letter of ours, so these can only be where a commit starts.
+    let parts = git(dir, asked)?.split("commit $took\n")
+    if parts.len() != 2 { return false }
+    let rest = parts[1].split("\ncommit ")
+    let later = parts[1][rest[0].len()..parts[1].len()]
+    let old = replaced(work, "${parts[0]}${rest[0]}", apart)
+    // Git can write the way back of a swap with the other of the two lines. So the way back itself counts too.
+    let turned: Vec<str> = ["--literal-pathspecs", "log", "-R", "--format=", "--no-follow", "--no-show-signature", "--first-parent", "--diff-merges=first-parent", "--no-renames"]
+    for a in patch { turned.push(a.clone()) }
+    turned.push("${past[past.len() - 1].id}^..$took")
+    turned.push("--")
+    for path in files { turned.push(path.clone()) }
+    old.append_move([l.clone() for l in patch_lines(git(dir, turned)?, "+", apart) if has_word(l.split("\0")[1])])
+    let back = git(dir, undo)?
+    old.append_move(patch_lines(back, "+", false))
+    !takes_back(work, old, patch_lines(back, "-", apart), later, apart)
+}
+
+/// The lines that a patch adds or removes, by `sign`, each after its file if those are kept `apart`.
+priv fn patch_lines(patch: str, sign: str, apart: bool) -> Vec<str> {
+    let lines: Vec<str> = []
+    let header = true
+    let file = ""
+    for line in patch.split("\n") {
+        if line.starts_with("diff ") {
+            header = true
+            if apart { file = line.clone() }
+        }
+        if line.starts_with("@@ ") { header = false }
+        if !header && line.starts_with(sign) { lines.push("$file\0${line[1..line.len()].trim()}") }
+    }
+    lines
+}
+
+priv fn set_of(lines: Vec<str>) -> Set<str> {
+    let set = Set.new<str>()
+    for line in lines { let _ = set.insert(line.clone()) }
+    set
+}
+
+/// Whether there is more to a line than brackets, which come and go everywhere.
+priv fn has_word(line: str) -> bool {
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b >= 128 || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' { return true }
+    }
+    false
+}
+
+/// What main lost up to where the work was in, from its patches to the same files. Main can have had another text there
+/// than the branch started from, and an undo brings that one back. A line without a word counts only if its change
+/// shares a line with the work.
+fn replaced(work: str, landing: str, apart: bool) -> Vec<str> {
+    let made = set_of(patch_lines(work, "+", apart))
+    let gone = set_of(patch_lines(work, "-", apart))
+    let old: Vec<str> = []
+    let ours = false
+    let header = true
+    let file = ""
+    let lost: Vec<str> = []
+    for line in "$landing\n@@ end".split("\n") {
+        if line.starts_with("commit ") || line.starts_with("diff ") || line.starts_with("@@ ") {
+            for text in lost { if ours || has_word(text) { old.push("$file\0$text") } }
+            lost = []
+            ours = false
+            header = !line.starts_with("@@ ")
+            if apart && line.starts_with("diff ") { file = line.clone() }
+            continue
+        }
+        if header || line.is_empty() { continue }
+        let text = line[1..line.len()].trim()
+        if text.is_empty() { continue }
+        if line.starts_with("+") && made.contains("$file\0$text") { ours = true }
+        if line.starts_with("-") {
+            if gone.contains("$file\0$text") { ours = true }
+            lost.push(text)
+        }
+    }
+    old
+}
+
+/// `files` and the names they got since, from git's raw log, oldest commit first. Git guesses what moved where by how alike
+/// two files are, and between a config and its copy it can guess wrong. So only a file that went and came in one commit,
+/// unchanged and as the only one of its kind, has moved. None if one is gone otherwise, or back under a name it had.
+fn names_since(raw: Vec<str>, files: Vec<str>) -> Option<Vec<str>> {
+    let names = files.slice(0, files.len())
+    let went: Vec<(str, str)> = []
+    let came: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i <= raw.len() {
+        if i == raw.len() || raw[i].is_empty() {
+            for (what, path) in went {
+                if !names.contains(path) { continue }
+                let to = [c.1.clone() for c in came if c.0 == what]
+                if to.len() != 1 || went.count({ w => w.0 == what }) != 1 || names.contains(to[0]) { return .None }
+                names.push(to[0].clone())
+            }
+            went = []
+            came = []
+            i += 1
+            continue
+        }
+        // Git starts a commit's first one on a new line.
+        let fields = raw[i].trim().split(" ")
+        if fields.len() != 5 || i + 1 >= raw.len() { return .None }
+        if fields[4] == "D" { went.push(("${fields[0]} ${fields[2]}", raw[i + 1].clone())) }
+        if fields[4] == "A" { came.push((":${fields[1]} ${fields[3]}", raw[i + 1].clone())) }
+        i += 2
+    }
+    .Some(names)
+}
+
+/// With this many commits to the same files we give up and keep the fork.
+const REACH: u64 = 200
+/// How many of those we try from either end. Each costs a merge, and git keeps what that writes for two weeks.
+const TRIES: u64 = 20
+
+/// Whether the patches in `later`, oldest first, undo some of the patch `work`. A merge can't tell: where both sides
+/// changed the same place, it only sees that they differ. So any line coming back that the work removed counts, and any
+/// change that leaves fewer lines where the work had put some, or that makes, deletes or changes the mode of a file.
+/// `old` has more lines that count as removed, and `more` as added. A blank line or a bracket counts only in a change that has no
+/// words or replaces the work, as others have them by chance.
+fn takes_back(work: str, old: Vec<str>, more: Vec<str>, later: str, apart: bool) -> bool {
+    // What the branch itself removed or added counts in any file, as lines move between them.
+    let back = patch_lines(work, "-", false)
+    for text in old { back.push(text.clone()) }
+    let gone = set_of(back)
+    let made = set_of(patch_lines(work, "+", false))
+    for text in more { let _ = made.insert(text.clone()) }
+    let header = true
+    let file = ""
+    let cut: Vec<str> = []
+    let fresh: Vec<str> = []
+    for line in "$later\n@@ end".split("\n") {
+        if line.starts_with("diff ") || line.starts_with("@@ ") {
+            let ours = counts(cut, made, !fresh.is_empty())
+            if counts(fresh, gone, !ours) { return true }
+            if ours {
+                if fresh.len() < cut.len() { return true }
+                // What replaced the work stands for it from here on.
+                for text in fresh { let _ = made.insert(text.clone()) }
+            }
+            cut = []
+            fresh = []
+            header = line.starts_with("diff ")
+            if apart && header { file = line.clone() }
+            continue
+        }
+        if header {
+            if line.starts_with("old mode") || line.starts_with("new file mode") || line.starts_with("deleted file mode") { return true }
+            continue
+        }
+        if line.starts_with("-") { cut.push("$file\0${line[1..line.len()].trim()}") }
+        if line.starts_with("+") { fresh.push("$file\0${line[1..line.len()].trim()}") }
+    }
+    false
+}
+
+/// Whether one of `lines`, each after its file, is in `known`, for its file or for any. With `strict` one without a word
+/// counts only if none of them has any.
+priv fn counts(lines: Vec<str>, known: Set<str>, strict: bool) -> bool {
+    let picky = strict && lines.any({ l => has_word(l.split("\0")[1]) })
+    lines.any({ l => (known.contains(l) || known.contains("\0${l.split("\0")[1]}")) && (!picky || has_word(l.split("\0")[1])) })
+}
+
+/// The longest line a patch adds, or nothing.
+priv fn longest_added(patch: str) -> str {
+    let best = ""
+    let header = true
+    for line in patch.split("\n") {
+        if line.starts_with("diff ") { header = true }
+        if line.starts_with("@@ ") { header = false }
+        // A replacement character stands for bytes that aren't UTF-8, which we couldn't look for.
+        if !header && line.starts_with("+") && line.len() > best.len() + 1 && line.len() < 1000 && !line.contains("\u{fffd}") && !line.contains("\0") { best = line[1..line.len()].trim() }
+    }
+    best
+}
+
+/// The commits that have `line` in one of `paths`. Only they can have all of the branch's work, and looking is far
+/// cheaper than a merge. The oldest is most likely the one, and the newest if the work landed twice.
+priv fn with_line(dir: str, line: str, points: Vec<Point>, paths: Vec<str>) -> Vec<Point> needs { std.sys.Process } fails { Stop } {
+    if points.is_empty() { return [] }
+    let hits = Set.new<str>()
+    if !line.is_empty() {
+        let cmd = std.sys.command("git")
+        cmd.cwd = dir.clone()
+        cmd.args = ["--literal-pathspecs", "grep", "-l", "-z", "-a", "-F", "--no-color", "--full-name", "--no-recurse-submodules", "-e", line.clone()]
+        for p in points { cmd.args.push(p.id.clone()) }
+        cmd.args.push("--")
+        for path in paths { cmd.args.push(path.clone()) }
+        let out = std.sys.Process.run_status(cmd) catch { _ => fail Stop { message: "can't search in git" } }
+        for hit in split_nul(out.stdout) { let _ = hits.insert(hit.split(":")[0].clone()) }
+    }
+    let found = [Point { id: p.id.clone(), tree: p.tree.clone() } for p in points if line.is_empty() || hits.contains(p.id)]
+    if found.len() <= 2 * TRIES { return found }
+    let ends = found.slice(0, TRIES)
+    ends.append_move(found.slice(found.len() - TRIES, found.len()))
+    ends
+}
+
+/// The files that differ between two commits, submodules included whatever git is told to ignore.
+priv fn file_changes(dir: str, a: str, b: str) -> Vec<Change> needs { std.sys.Process } fails { Stop } {
+    let raw = split_nul(git(dir, ["diff-tree", "-r", "--raw", "-z", "--no-abbrev", "--no-renames", "--ignore-submodules=none", a.clone(), b.clone()])?)
+    let list: Vec<Change> = []
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        let f = raw[i].split(" ")
+        if f.len() != 5 { fail Stop { message: "can't read git's list of changes" } }
+        list.push(Change { path: raw[i + 1].clone(), how: f[4].clone(), was: f[2].clone(), now: f[3].clone() })
+        i += 2
+    }
+    list
+}
+
+/// Has git guess what moved. Without it, a file the branch deleted and main moved and edited looks deleted in both. With it
+/// alone, the branch's work can be looked for in the wrong file. So all of the work is there only if both say so.
+const MOVES: [str; 1] = ["-Xfind-renames"]
+
+/// For each commit, whether merging `head` into it leaves it as it is. With -Xours the commit wins every conflict.
+priv fn unchanged(dir: str, base: str, head: str, points: Vec<Point>, how: [str]) -> Vec<bool> needs { std.sys.Process } fails { Stop } {
+    let input = ""
+    for p in points { input.push("$base -- ${p.id} $head\n") }
+    let cmd = std.sys.command("git")
+    cmd.cwd = dir.clone()
+    // Anyone can configure a driver, even one called text. A name that nobody can know gives git's own.
+    // Only a file that moved as it was is followed: it has none of the work, so the merge changes it. The rest are
+    // options, as git 2.43 reads no merge.* here, and it can't turn renames off. The last option wins.
+    cmd.args = ["--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-c", "core.attributesFile=/dev/null", "-c", "merge.default=shunt-$base", "merge-tree", "--stdin", "--no-messages", "--name-only", "-z", "-Xno-renormalize", "-Xfind-renames=100%"]
+    let ours = how.any({ h => h == "-Xours" })
+    for h in how { cmd.args.push(h.clone()) }
+    let failed = "git couldn't try a merge"
+    let child = std.sys.spawn_stdin(cmd) catch { _ => fail Stop { message: failed.clone() } }
+    child.write_all(input) catch { _ => { std.sys.PipeChild.abort(move child); fail Stop { message: failed.clone() } } }
+    let out = std.sys.PipeChild.close(move child) catch { _ => fail Stop { message: failed.clone() } }
+    let results = out.stdout.split("\0\0")
+    if out.status != std.sys.Exit.Code(0) || results.len() != points.len() + 1 { fail Stop { message: failed } }
+    let same: Vec<bool> = []
+    for i in 0..points.len() {
+        let parts = results[i].split("\0")
+        // A submodule that both moved is a conflict even when main wins it. The tree still tells.
+        same.push(parts.len() > 1 && parts[1] == points[i].tree && (ours || parts[0] == "1"))
+    }
+    same
+}

@@ -1,0 +1,24 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/shunt
+/out/
+.wrangler/
+
+# One person's notes and tools. .githooks/guard stops them too.
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+PROGRESS.md
+.claude/
+.codex/
+.cursor/
+tasks/
+specs/
+.env
+.env.*

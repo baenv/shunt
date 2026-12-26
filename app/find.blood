@@ -1,0 +1,90 @@
+namespace shunt.app
+
+/// How far below the home folder repos are looked for.
+const DEEP: u64 = 7
+
+/// Folders that hold what a build or a tool made, never a person's repo. Hidden ones are left out as well.
+const MADE_BY_TOOLS: Vec<str> = ["Library", "node_modules", "bower_components", "target", "build", "dist", "out", "vendor", "Pods", "Carthage", "DerivedData", "venv", "__pycache__", "site-packages"]
+/// macOS shows these folders as one file, and asks the person before an app may look in some.
+const BUNDLES: Vec<str> = [".app", ".photoslibrary", ".musiclibrary", ".tvlibrary", ".bundle", ".framework", ".xcodeproj"]
+
+/// macOS asks the person before an app may look in these, and the app stands still until they answer. They come
+/// last, so that the vault is full by then.
+const ASKED: Vec<str> = ["Desktop", "Documents", "Downloads"]
+
+priv fn passes(name: str) -> bool { name.starts_with(".") || MADE_BY_TOOLS.contains(name) || BUNDLES.any { b => name.ends_with(b) } }
+
+/// What a walk has to tell: the folder it's in, and each repo. `on` says whether to go on.
+struct Walk { at: str, repo: bool }
+
+/// Finds the repos below `home`, each as soon as it's seen. Returns how many folders couldn't be read. A folder
+/// whose `.git` is a file is a worktree or a submodule, so it belongs to a repo that is found by itself. It stays on
+/// the disk of the home folder, as one over the network can take minutes to answer.
+fn walk(home: str, tell: Walk -> bool) -> u64 needs { std.sys.Fs } {
+    let left: Vec<(str, u64)> = [(home.clone(), 0)]
+    let later: Vec<(str, u64)> = []
+    let skipped: u64 = 0
+    let disk = disk_of(home)
+    // The nearest folders first, as that's where most repos are.
+    let next: u64 = 0
+    while next < left.len() || !later.is_empty() {
+        if next == left.len() { left.append_move(std.mem.replace<Vec<(str, u64)>>(mut later, [])) }
+        let (dir, deep) = left[next].clone()
+        next += 1
+        if deep <= 3 && !tell(Walk { at: dir.clone(), repo: false }) { return skipped }
+        if disk_of(dir) != disk { continue }
+        let all = std.sys.Fs.list(dir) catch { _ => { skipped += 1; continue } }
+        let git = all.find_index { e => e.name == ".git" }
+        if git is .Some(i) { if !(all[i].kind is .Dir) { continue } }
+        if git is .Some(_) && (std.sys.Fs.exists("$dir/.git/HEAD") ?? false) && !tell(Walk { at: dir.clone(), repo: true }) { return skipped }
+        if deep == DEEP { continue }
+        for e in all { if e.kind is .Dir && !passes(e.name) {
+            if deep == 0 && ASKED.contains(e.name) { later.push(("$dir/${e.name}", 1)) } else { left.push(("$dir/${e.name}", deep + 1)) }
+        } }
+    }
+    skipped
+}
+
+priv fn disk_of(dir: str) -> u64 needs { std.sys.Fs } { (try { std.sys.Fs.lstat(dir)?.dev } catch { _ => 0 }) }
+
+/// Whether git knows of a worktree of this repo, without asking git.
+priv fn has_worktrees(repo: str) -> bool needs { std.sys.Fs } { !(std.sys.Fs.list("$repo/.git/worktrees") ?? []).is_empty() }
+
+/// The branch a repo has open, or the start of its commit, without asking git.
+priv fn head_of(repo: str) -> str needs { std.sys.Fs } {
+    let text = (std.sys.Fs.read_text("$repo/.git/HEAD") ?? "").trim()
+    if text.starts_with("ref: refs/heads/") { text[16..text.len()].clone() } else { text[0..std.num.min(text.len(), 7)].clone() }
+}
+
+/// What the page shows of a repo as it is now, or git's words when it can't be read. `names` also reads the
+/// branches, for the hint beside a new name.
+priv fn read_repo(path: str, names: bool) -> shunt.view.News needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    try {
+        let repo = shunt.open_repo_at(path)?
+        let trees = [tree_of(h) for h in shunt.held_of(repo)?]
+        let (here, far): (Vec<str>, Vec<str>) = if names { shunt.branches_of(repo)? } else { ([], []) }
+        .Read { path: path.clone(), into: shunt.into_of(repo), trees, here, far }
+    } catch { shunt.Stop { message } => .Broken { path: path.clone(), why: message.clone() } }
+}
+
+/// Carries shunt's answer over to the window. `shunt clean` only takes what shunt made, so nothing else can go.
+priv fn tree_of(h: shunt.Held) -> shunt.view.Tree {
+    let f = h.facts
+    let why: shunt.view.Why = if f.kept.is_empty() { if f.ours { .CanGo } else { .Unsure } }
+        else if f.kept == shunt.UNBEGUN { .New } else if f.kept == shunt.UNMERGED { .Unmerged } else if f.kept == shunt.UNKNOWN { .Unsure } else { .Holds }
+    shunt.view.Tree {
+        path: f.path.clone(), branch: f.branch.clone(), head: short(f.head), ours: f.ours, goes: h.goes, why, busy: h.busy.clone(), landed: h.landed,
+        dirty: f.dirty, alone: f.alone, only: f.only, files: h.files.clone(), some: f.some.clone(),
+        ahead: f.ahead, behind: f.behind, last: f.last, subject: f.subject.clone(), bars: h.bars.clone(),
+    }
+}
+
+priv fn short(head: str) -> str { head[0..std.num.min(head.len(), 7)].clone() }
+
+/// What each worktree of a repo gives back. Nothing where the system can't say.
+priv fn weigh_disk(path: str) -> Option<shunt.view.News> needs { std.sys.Fs, std.sys.Process, std.os.Libc, shunt.Disk, std.tasks.Tasks } {
+    try {
+        let repo = shunt.open_repo_at(path)?
+        .Some(.Sized { path: path.clone(), own: shunt.own_of(repo)? })
+    } catch { shunt.Stop { .. } => .None }
+}

@@ -1,0 +1,10 @@
+/// The window of the shunt app: what it shows and what a press does. It can't touch a disk or start a process.
+Package {
+    name: "shunt.view"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        // Blood 0.0.21 with a faster `LayerBand.place`, as marrow uses. Go back to `.Blood` when a release has it.
+        Dep { name: "ui", source: .Git { url: "https://github.com/baenv/blood.git", rev: "d147fec8b27f3a135d362d6a17ca80bc0830e10d", path: "pkg/ui" }, caps: [], allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}

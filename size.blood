@@ -1,0 +1,112 @@
+/// How much disk a fork really takes. Forks share blocks, and `du` counts a shared block in each.
+namespace shunt
+
+/// A file of a checkout, as APFS tells it.
+@derive(Copy, Eq, std.Show)
+pub struct Piece {
+    /// The same for files that share all their blocks.
+    pub clone: u64
+    /// The same for hard links of one file.
+    pub file: u64
+    /// What it takes on the disk, shared or not.
+    pub held: u64
+    /// What comes back when this file alone goes.
+    pub freed: u64
+    /// How many files share all its blocks, itself included, wherever on the disk they are.
+    pub sharers: u64
+}
+
+priv struct Placed { piece: Piece, tree: u64 }
+
+/// For each checkout, the bytes that come back when it goes. A file with a clone in another checkout
+/// gives nothing, and neither does
+/// one with a clone elsewhere on the disk. Clones and links that all lie in one checkout count once.
+pub fn own_bytes(trees: Vec<Vec<Piece>>) -> Vec<u64> {
+    let own: Vec<u64> = []
+    let all: Vec<Placed> = []
+    for tree in 0..trees.len() {
+        own.push(0)
+        for piece in trees[tree] { all.push(Placed { piece, tree }) }
+    }
+    all.sort_unstable_by { a, b => a.piece.clone.cmp(b.piece.clone).then(a.piece.file.cmp(b.piece.file)) }
+    let at: u64 = 0
+    while at < all.len() {
+        let first = all[at].piece
+        let tree = all[at].tree
+        let alone = true
+        let files: u64 = 1
+        let end = at + 1
+        while end < all.len() && all[end].piece.clone == first.clone {
+            if all[end].tree != tree { alone = false }
+            if all[end].piece.file != all[end - 1].piece.file { files = files + 1 }
+            end = end + 1
+        }
+        if alone { own[tree] = own[tree] + (if files == 1 { first.freed } else if first.sharers <= files { first.held } else { 0 }) }
+        at = end
+    }
+    own
+}
+
+/// `588 MB`, `1.8 GB`.
+pub fn show_bytes(n: u64) -> str {
+    if n >= 1_000_000_000 { "${n / 1_000_000_000}.${n % 1_000_000_000 / 100_000_000} GB" } else { "${(n + 999_999) / 1_000_000} MB" }
+}
+
+/// macOS's `struct attrlist`: which facts to give for each file.
+@repr(C)
+pub struct Ask { count: u16, reserved: u16, common: u32, volume: u32, dir: u32, file: u32, fork: u32 }
+
+pub shareable extern service Disk { @target(os = "macos") fn list(fd: i32, ask: Ask, mut out: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlistbulk"; }
+
+/// The files under `root`, but for those in `.git` and in other checkouts. It asks for a folder at a
+/// time, so it opens no file.
+priv fn pieces_in(root: str, checkouts: Vec<str>) -> Vec<Piece> needs { std.sys.Fs, std.os.Libc, Disk } {
+    // What was given, name, kind and file number. Then the size on the disk. Then what's private, the clone's number and its count.
+    let ask = Ask { count: 5, reserved: 0, common: 0x8200_0009, volume: 0, dir: 0, file: 0x4, fork: 0x1108 }
+    let out: Vec<Piece> = []
+    let room = std.bytes.Bytes.zeroed(262_144)
+    let folders: Vec<str> = [root.clone()]
+    while !folders.is_empty() {
+        let dir = folders.pop() catch { NotFound => break }
+        // One that went away or can't be read gives nothing.
+        let fd = std.sys.Fs.open(dir, .Read) catch { _ => continue }
+        while true {
+            let count = Disk.list(fd.borrow().raw_fd(), ask, mut room.slice_mut(0, 262_144), 0x20) catch { _ => break }
+            if count <= 0 { break }
+            let data = room.view_range(0, 262_144)
+            let at: u64 = 0
+            for _ in 0..count {
+                let kind = std.bytes.load_u32_le(data, at + 32)
+                if kind == 2 {
+                    let from = at + 24 + std.bytes.load_u32_le(data, at + 24).to_u64()
+                    let name = std.text.from_utf8_slice(data[from..from + std.bytes.load_u32_le(data, at + 28).to_u64() - 1]) catch { std.Malformed { .. } => "" }
+                    let path = "$dir/$name"
+                    if !name.is_empty() && name != ".git" && !checkouts.contains(path) { folders.push(path) }
+                } else if kind == 1 && std.bytes.load_u32_le(data, at + 20) == ask.fork {
+                    out.push(Piece {
+                        file: std.bytes.load_u64_le(data, at + 36),
+                        held: std.bytes.load_u64_le(data, at + 44),
+                        freed: std.bytes.load_u64_le(data, at + 52),
+                        clone: std.bytes.load_u64_le(data, at + 60),
+                        sharers: std.bytes.load_u32_le(data, at + 68).to_u64(),
+                    })
+                }
+                at = at + std.bytes.load_u32_le(data, at).to_u64()
+            }
+        }
+        std.sys.close_quiet(move fd)
+    }
+    out
+}
+
+/// What removing each of `paths` would give back, in the same order, or `None` where the system
+/// can't say. `paths` must be every checkout that shares files, or shared bytes count as one's own.
+pub fn sizes_of(paths: Vec<str>) -> Option<Vec<u64>> needs { std.sys.Fs, std.os.Libc, Disk, std.tasks.Tasks } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let trees = std.tasks.par_map(paths) { p => pieces_in(p, paths) }
+    // A disk without clones tells nothing about them.
+    let told = false
+    for t in trees { if !t.is_empty() { told = true } }
+    if !told { return .None }
+    .Some(own_bytes(trees))
+}
