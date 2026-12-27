@@ -71,8 +71,8 @@ fn parse_lsof(text: str) -> Vec<Program> {
 /// Spotlight reads every new file for a moment.
 priv fn is_indexer(name: str) -> bool { ["mds", "mds_stores", "mdworker", "mdworker_shared"].any({ n => n == name }) }
 
-/// Whether a command line is git's file watcher, which `core.fsmonitor` or an agent starts for a checkout. It runs until
-/// the checkout goes, and only tells git which files changed. The words must be at the end, as a commit's message can have them too.
+/// Whether a command line is git's file watcher, which `core.fsmonitor` or an agent starts for a checkout. It runs as
+/// long as the checkout is there, and only tells git which files changed. The words must be at the end, as a commit's message can have them too.
 fn is_watcher(command: str) -> bool {
     let parts = command.trim().split(" fsmonitor--daemon run")
     let tail = parts[parts.len() - 1]

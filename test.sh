@@ -661,13 +661,14 @@ ok "so does a window with several folders, through a link" 'refuses "tail ($pid)
 rm "$w/workspace.json"; mkfifo "$w/workspace.json"
 ok "a pipe in that place doesn't hang shunt" '"$shunt" ls | grep -q "○ q"'
 stop_program "$pid"
-if git -C "$f" fsmonitor--daemon start >/dev/null 2>&1; then
+# On Linux it has no file of the fork open, so there it never kept one.
+if [ "$(uname)" = Darwin ] && git -C "$f" fsmonitor--daemon start >/dev/null 2>&1; then
   watcher=$(lsof -a -c git +D "$f" -t 2>/dev/null | head -n 1)
   ok "git's file watcher doesn't keep it" '[ -n "$watcher" ] && ! "$shunt" ls | grep -q "($watcher)"'
   (cd "$f" && exec sleep 60) & pid=$!; sleep 0.3
   ok "another program beside it does" 'refuses "q.: sleep ($pid) is running in it" done q'
   stop_program "$pid"
-else echo "skip file watcher: git has none here"; fi
+else echo "skip file watcher: only a Mac's git opens the fork for it"; fi
 ok "it goes once they end" '"$shunt" done q 2>/dev/null && [ ! -e "$f" ]'
 if [ -n "${watcher:-}" ]; then
   i=0; while kill -0 "$watcher" 2>/dev/null && [ "$i" -lt 100 ]; do sleep .1; i=$((i+1)); done

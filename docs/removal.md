@@ -10,8 +10,9 @@ works in it, and one that was squashed or rebased into main is seen as merged, u
   down. VS Code keeps `workspaceStorage/ID/state.vscdb` open for each window, and `workspace.json` next to it names the
   folder, or a `.code-workspace` that lists several. Links are resolved. Neither system shows another user's open files, so for those `ps` gives the command line. What stays unseen: such
   a program that doesn't name the path, a container that mounts the fork, and an editor of another make with no file open.
-  Git's file watcher, `git fsmonitor--daemon run`, doesn't count. It holds no work, runs for as long as the fork is there,
-  and ends when the fork goes. `core.fsmonitor` starts one, and so does Claude Code.
+  Git's file watcher, `git fsmonitor--daemon run`, doesn't count. It holds no work and runs for as long as the fork is
+  there. `core.fsmonitor` starts one, and so does Claude Code. On macOS it has the fork open, and ends when the fork goes.
+  On Linux it has none of its files open, and git may leave it running afterwards.
 - **One rule**: `held_at` judges, for everybody. `ls`, `map`, `clean` and the app read `kept`.
 - **Ignored files**: one is the untouched clone if it has the time and size of the main checkout's. If main wrote its own since,
   the fork's must be older than the fork and than main's, and its ctime must lie between the making of the worktree and
