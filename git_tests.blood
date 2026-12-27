@@ -75,6 +75,13 @@ test "a program is named once, however much it has open, and Spotlight never" {
     assert ps.in_tree("/a", false) == ["node (2)"]
 }
 
+test "git's file watcher doesn't count, but any other git does" {
+    let said = "  1  501 shunt\n  2  501 /opt/homebrew/bin/git -c a=f() fsmonitor--daemon run\n  3 501 git fsmonitor--daemon run --detach --ipc-threads=8\n  4 501 git commit -m stop fsmonitor--daemon run by hand\n  5 501 vim fsmonitor--daemon run\n  6 501 git fsmonitor--daemon runs\n  7 501 git rebase main\n"
+    assert parse_watchers(said) == ["2", "3"]
+    let ps = Programs { own: "1", watchers: ["2", "8"], all: parse_lsof("p1\nR0\ncshunt\nn/\np2\nR9\ncgit\nn/a\np4\nR9\ncgit\nn/a\np8\nR9\ncvim\nn/a\n") }
+    assert ps.in_tree("/a", false) == ["git (4)", "vim (8)"]
+}
+
 test "programs of others count by their command line" {
     let outside = parse_ps("    1     0 /sbin/launchd\n   10   501 shunt ls\n   20   501 vim /a\n   30     0 /usr/bin/vim /a/x y\n", "10")
     assert outside.len() == 2

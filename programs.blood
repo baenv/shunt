@@ -5,7 +5,13 @@ namespace shunt
 struct Program { pid: str, parent: str, name: str, path: str }
 /// A program we may not look into, by its command line.
 struct Outsider { pid: str, command: str }
-struct Programs { all: Vec<Program> = [], outside: Vec<Outsider> = [], own: str = "" }
+struct Programs {
+    all: Vec<Program> = []
+    outside: Vec<Outsider> = []
+    /// The pids of git's file watchers.
+    watchers: Vec<str> = []
+    own: str = ""
+}
 
 /// lsof can print bytes in octal or hex.
 fn unescape_lsof(s: str) -> str {
@@ -65,8 +71,16 @@ fn parse_lsof(text: str) -> Vec<Program> {
 /// Spotlight reads every new file for a moment.
 priv fn is_indexer(name: str) -> bool { ["mds", "mds_stores", "mdworker", "mdworker_shared"].any({ n => n == name }) }
 
-/// `ps -o pid=,uid=,command=`: the programs of anyone but the one who runs `own`.
-fn parse_ps(text: str, own: str) -> Vec<Outsider> {
+/// Whether a command line is git's file watcher, which `core.fsmonitor` or an agent starts for a checkout. It runs until
+/// the checkout goes, and only tells git which files changed. The words must be at the end, as a commit's message can have them too.
+fn is_watcher(command: str) -> bool {
+    let parts = command.trim().split(" fsmonitor--daemon run")
+    let tail = parts[parts.len() - 1]
+    parts.len() > 1 && leaf(command.trim().split(" ")[0]) == "git" && (tail.is_empty() || tail.starts_with(" ")) && !tail.split(" ").any({ w => !w.is_empty() && !w.starts_with("--") })
+}
+
+/// `ps -o pid=,uid=,command=` as pid, user and command line.
+priv fn ps_rows(text: str) -> Vec<(str, str, str)> {
     let rows: Vec<(str, str, str)> = []
     for line in text.lines() {
         let pid = line.trim()
@@ -75,6 +89,14 @@ fn parse_ps(text: str, own: str) -> Vec<Outsider> {
         let b = uid.find(" ") ?? continue
         rows.push((pid[0..a].clone(), uid[0..b].clone(), uid[b..uid.len()].trim()))
     }
+    rows
+}
+
+fn parse_watchers(text: str) -> Vec<str> { [r.0.clone() for r in ps_rows(text) if is_watcher(r.2)] }
+
+/// The programs of anyone but the one who runs `own`.
+fn parse_ps(text: str, own: str) -> Vec<Outsider> {
+    let rows = ps_rows(text)
     let me = rows.find_index({ r => r.0 == own }) ?? return []
     [Outsider { pid: r.0.clone(), command: r.2.clone() } for r in rows if r.1 != rows[me].1]
 }
@@ -173,7 +195,7 @@ fn programs() -> Programs needs { std.sys.Process, std.sys.Fs } {
     let ps = std.sys.command("ps")
     ps.args = ["-axww", "-o", "pid=,uid=,command="]
     let said = std.sys.Process.run_status(ps) catch { _ => return Programs { all, own } }
-    Programs { all, outside: parse_ps(said.stdout, own), own }
+    Programs { all, outside: parse_ps(said.stdout, own), watchers: parse_watchers(said.stdout), own }
 }
 
 /// On macOS git can compose letters that lsof reads in their on-disk form.
@@ -215,7 +237,7 @@ fn Programs.in_tree(ps: Programs, path: str, named: bool) -> Vec<str> {
     }
     let names: Vec<str> = []
     for p in ps.all {
-        if !is_within(p.path, path) || skip.contains(p.pid) || helpers.contains(p.pid) || is_indexer(p.name) { continue }
+        if !is_within(p.path, path) || skip.contains(p.pid) || helpers.contains(p.pid) || is_indexer(p.name) || (p.name == "git" && ps.watchers.contains(p.pid)) { continue }
         let name = "${p.name} (${p.pid})"
         if !names.contains(name) { names.push(name) }
     }
