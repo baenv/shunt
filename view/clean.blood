@@ -1,0 +1,234 @@
+/// Cleaning up in one go. Claude names worktrees of any repo, each becomes a row with a tick, and one press does them all.
+/// What a row says would be lost comes from shunt, never from Claude.
+namespace shunt.view
+
+/// How far a row is. Only an `Open` one can be ticked.
+@derive(Copy, Eq) enum Fate { Looking, Open, Going, Gone, Kept }
+
+/// A worktree Claude thinks is finished.
+struct Pick {
+    repo: str
+    /// The name of its repo, and the branch the main checkout has open.
+    of: str
+    into: str
+    tree: Tree
+    /// Its commits go into the main checkout first.
+    merge: bool
+    /// Claude's reason, in a few words.
+    why: str
+    /// All that removing it would lose, as it was read for this row. Nothing when it loses nothing.
+    print: Option<Vec<str>> = .None
+    on: bool = false
+    fate: Fate
+    /// What came of it, or why it can't be ticked.
+    note: str = ""
+    /// Its last commit, once it's gone.
+    copy: str = ""
+}
+
+/// What keeps `shunt clean` from removing it, in words. Empty when nothing does.
+fn Tree.kept(t: Tree) -> str {
+    match t.why { .CanGo => "", .New => "it has no commits yet", .Unmerged => "it isn't merged", .Unsure => "shunt can't tell if it's finished", .Holds => if t.busy.is_empty() { "it holds work" } else { t.busy.clone() } }
+}
+
+/// What removing it loses: how much of each kind, then the names. Empty when nothing is.
+fn Tree.loses(t: Tree) -> str {
+    let (kinds, names): (Vec<str>, Vec<str>) = ([], [])
+    if t.dirty > 0 { kinds.push(count(t.dirty, "uncommitted file", "uncommitted files")); names.append_move([f.clone() for f in t.files]) }
+    if t.lost() > 0 { kinds.push("${count(t.lost(), "commit", "commits")} on no other branch"); names.append_move([f.clone() for f in t.lone]) }
+    if t.only > 0 { kinds.push(count(t.only, "ignored file", "ignored files")); names.append_move([f.clone() for f in t.some]) }
+    if kinds.is_empty() { return "" }
+    let all = t.dirty + t.lost() + t.only
+    if names.len() > 9 { names.truncate(9) }
+    let more = if all > names.len() && !names.is_empty() { " and ${all - names.len()} more" } else { "" }
+    "${std.text.join(kinds, ", ")}${if names.is_empty() { "" } else { ": ${std.text.join(names, ", ")}$more" }}"
+}
+
+/// The line under its name.
+fn Pick.facts(q: Pick) -> str {
+    let t: view Tree = q.tree
+    match q.fate {
+        .Looking => "looking at what is in it"
+        .Going => if q.merge { "merging" } else { "removing" }
+        .Gone | .Kept => q.note.clone()
+        .Open => {
+            let loss = t.loses()
+            let out = if q.note.is_empty() { "" } else { "${q.note} " }
+            if q.merge { out.push("${count(t.ahead, "commit goes", "commits go")} into ${q.into}, ${if t.only > 0 { "and it stays, as ${count(t.only, "ignored file is", "ignored files are")} only here" } else { "then it's removed" }}.") }
+            else if !loss.is_empty() { out.push("loses $loss") }
+            else { out.push("nothing is lost.${if t.can_go() || t.why is .Holds { "" } else { " ${t.kept()}." }}") }
+            out
+        }
+    }
+}
+
+priv fn Pick.losing(q: Pick) -> bool { !q.merge && !q.tree.loses().is_empty() }
+priv fn Pick.lines(q: Pick, w: f32) -> Vec<str> { wrap(q.facts(), std.num.max(room(std.num.min(w, 900.0) - 26.0, 12.0), 12)) }
+priv fn Pick.high(q: Pick, w: f32) -> f32 { 30.0 + q.lines(w).len().to_f32() * 18.0 }
+
+/// As high as `one_list` draws it.
+fn Job.list_high(j: Job, w: f32) -> f32 {
+    if j.busy() || j.picks.is_empty() { return 0.0 }
+    let high = TALL + 16.0
+    for q in j.picks { high += q.high(w) }
+    high
+}
+
+/// Whether the latest answer has such a list. It's long, so it may lie over the foot of the page.
+fn State.lists(s: State) -> bool {
+    if !s.talking || s.jobs.is_empty() { return false }
+    let j: view Job = s.jobs[s.jobs.len() - 1]
+    !j.busy() && !j.picks.is_empty()
+}
+
+fn Job.ticked(j: Job) -> u64 { j.picks.count { q => q.fate is .Open && q.on } }
+priv fn Job.count_of(j: Job, f: Fate) -> u64 { j.picks.count { q => q.fate == f } }
+
+/// The worktree Claude means: by its path, or by its name where only one has it.
+priv fn State.found(s: State, repo: str, name: str) -> Option<(u64, u64)> {
+    let hits: Vec<(u64, u64)> = []
+    for i in 0..s.hearts.len() { for k in 0..s.hearts[i].trees.len() {
+        let t: view Tree = s.hearts[i].trees[k]
+        if t.path == name { return .Some((i, k)) }
+        if t.name() == name && (repo.is_empty() || s.hearts[i].path == repo) { hits.push((i, k)) }
+    } }
+    if hits.len() == 1 { .Some(hits[0]) } else { .None }
+}
+
+/// Adds the row that `[[clean PATH | remove or merge | WHY]]` stands for. Nothing for a worktree that isn't there.
+fn State.pick(mut s: State, j: u64, rest: str) {
+    let parts = [std.text.trim(x) for x in std.text.split(rest, "|")]
+    let at = s.found(s.jobs[j].repo, parts[0]) ?? return
+    let t = s.hearts[at.0].trees[at.1].clone()
+    if s.jobs[j].picks.any({ q => q.tree.path == t.path }) { return }
+    // What main has already isn't merged again.
+    let merge = parts.len() > 1 && parts[1] == "merge" && t.ahead > 0 && !t.landed
+    let word = s.work(t.path)
+    let note = if !t.bars.is_empty() { std.text.trim(t.bars.lines()[0].clone()) } else if !t.busy.is_empty() { "${t.busy}." } else if !word.is_empty() { "it's busy: $word." } else if merge && t.dirty > 0 { "${count(t.dirty, "file here isn't", "files here aren't")} committed, and a merge needs that first." } else { "" }
+    let fate: Fate = if !note.is_empty() { .Kept } else if merge || t.can_go() { .Open } else { .Looking }
+    // Ticked from the start is only what `shunt clean` would remove. The rest is for the person to say.
+    s.jobs[j].picks.push(Pick { repo: s.hearts[at.0].path.clone(), of: s.hearts[at.0].name.clone(), into: s.hearts[at.0].into.clone(), on: fate is .Open && !merge, tree: t, merge, why: if parts.len() > 2 { parts[2].clone() } else { "" }, fate, note })
+}
+
+/// Puts what is ticked on top, so that nobody has to scroll to see what the button does, and has shunt read what each
+/// of the others would lose.
+fn State.weigh_picks(mut s: State, j: u64) {
+    let all = std.mem.replace<Vec<Pick>>(mut s.jobs[j].picks, [])
+    for q in all { if q.on { s.jobs[j].picks.push(q.clone()) } }
+    for q in all { if !q.on { s.jobs[j].picks.push(q.clone()) } }
+    for q in s.jobs[j].picks { if q.fate is .Looking { s.out.push(.Weigh { repo: q.repo.clone(), tree: q.tree.path.clone() }) } }
+}
+
+fn State.tick(mut s: State, id: u64, tree: str) {
+    let j = s.jobs.find_index({ j => j.id == id }) ?? return
+    let k = s.jobs[j].picks.find_index({ q => q.tree.path == tree }) ?? return
+    if s.jobs[j].picks[k].fate is .Open { s.jobs[j].picks[k].on = !s.jobs[j].picks[k].on }
+}
+
+fn State.tick_all(mut s: State, id: u64, on: bool) {
+    let j = s.jobs.find_index({ j => j.id == id }) ?? return
+    for k in 0..s.jobs[j].picks.len() { if s.jobs[j].picks[k].fate is .Open { s.jobs[j].picks[k].on = on } }
+}
+
+/// Does all that is ticked. Each is looked at again just before it goes, and stays if it holds something the row didn't name.
+fn State.clean(mut s: State, id: u64) {
+    let j = s.jobs.find_index({ j => j.id == id }) ?? return
+    // Removing comes first, as a merge that is refused takes nothing back.
+    for merges in [false, true] { for k in 0..s.jobs[j].picks.len() {
+        let q = s.jobs[j].picks[k].clone()
+        if !(q.fate is .Open) || !q.on || q.merge != merges || !s.work(q.tree.path).is_empty() { continue }
+        s.jobs[j].picks[k].fate = .Going
+        s.jobs[j].picks[k].note = ""
+        s.busy.push(Busy { repo: q.repo.clone(), tree: q.tree.path.clone(), word: if merges { "merging" } else { "removing" } })
+        s.out.push(if merges { .Merge { repo: q.repo.clone(), tree: q.tree.path.clone() } } else { .Remove { repo: q.repo.clone(), tree: q.tree.path.clone(), seen: q.print.clone() } })
+    } }
+}
+
+/// The names of what went, each with its last commit.
+fn State.gone_from(s: State, id: u64) -> str {
+    let j = s.jobs.find_index({ j => j.id == id }) ?? return ""
+    std.text.join(["${q.of} ${q.tree.name()} ${q.copy}" for q in s.jobs[j].picks if q.fate is .Gone], "\n")
+}
+
+/// Puts news about a worktree in the rows that wait for it. True if a row had asked for it, so nobody else has to tell it.
+fn State.settle(mut s: State, n: News) -> bool {
+    let mine = false
+    for j in 0..s.jobs.len() { for k in 0..s.jobs[j].picks.len() {
+        let (path, fate) = (s.jobs[j].picks[k].tree.path.clone(), s.jobs[j].picks[k].fate)
+        if !(fate is .Going | .Looking) { continue }
+        match n {
+            .Removed { tree, line, copy, .. } => if tree == path { s.jobs[j].picks[k].fate = .Gone; s.jobs[j].picks[k].note = line.clone(); s.jobs[j].picks[k].copy = copy.clone(); mine = true }
+            .Merged { tree, line, stays, copy, .. } => if tree == path && fate is .Going {
+                s.jobs[j].picks[k].fate = if stays.is_empty() { .Gone } else { .Kept }
+                s.jobs[j].picks[k].note = if stays.is_empty() { line.clone() } else { "$line. it stays: $stays" }
+                s.jobs[j].picks[k].copy = copy.clone()
+                mine = true
+            }
+            .Refused { tree, lines, .. } => if tree == path { s.jobs[j].picks[k].fate = .Kept; s.jobs[j].picks[k].on = false; s.jobs[j].picks[k].note = std.text.join(lines, " "); mine = true }
+            .Weighed { tree, print, changed, .. } => if tree.path == path {
+                // It comes back from a removal when something changed, and then it has to be ticked again.
+                let bar = if !tree.bars.is_empty() { std.text.trim(tree.bars.lines()[0].clone()) } else if !tree.busy.is_empty() { "${tree.busy}." } else { "" }
+                s.jobs[j].picks[k].fate = if bar.is_empty() { .Open } else { .Kept }
+                s.jobs[j].picks[k].on = false
+                s.jobs[j].picks[k].note = if !bar.is_empty() { bar } else if fate is .Going { "kept, as this changed: $changed." } else { "" }
+                s.jobs[j].picks[k].tree = tree.clone()
+                s.jobs[j].picks[k].print = .Some([l.clone() for l in print])
+                mine = true
+            }
+            _ => ()
+        }
+    } }
+    mine
+}
+
+/// `merge 1, remove 4, 2 with work`.
+fn Job.does(j: Job) -> str {
+    let (merges, all, work) = (j.picks.count { q => q.fate is .Open && q.on && q.merge }, j.ticked(), j.picks.count { q => q.fate is .Open && q.on && q.losing() })
+    let parts: Vec<str> = []
+    if merges > 0 { parts.push("merge $merges") }
+    if all > merges { parts.push("remove ${all - merges}") }
+    if work > 0 { parts.push("$work with work") }
+    if parts.is_empty() { "nothing is ticked" } else { std.text.join(parts, ", ") }
+}
+
+/// The button for all of them, and under it a row for each.
+fn one_list(mut v: ui.View<Msg>, j: Job, newest: bool, w: f32, p: Look) {
+    if j.busy() || j.picks.is_empty() { return }
+    let (open, going, gone) = (j.count_of(.Open), j.count_of(.Going) + j.count_of(.Looking), j.count_of(.Gone))
+    strip(mut v, "do", w, TALL + 16.0) { mut v =>
+        let x: f32 = 0.0
+        if open > 0 {
+            let kind: Kind = if j.ticked() == 0 { .Off } else if j.picks.any({ q => q.fate is .Open && q.on && q.losing() }) { .Lose } else if newest { .Main } else { .Plain }
+            x += button(mut v, "go", j.does(), x, 8.0, kind, "", .Clean(j.id), p) + 18.0
+            let every = j.ticked() == open
+            let words = if every { "tick none" } else { "tick all" }
+            link(mut v, "all", words, x, 30.0, 13.0, p.body, .TickAll(j.id, !every), p)
+            x += wide("tick none", 13.0, TEXT) + 18.0
+        } else {
+            let words = if going > 0 { "$going to go" } else { "$gone gone, ${j.count_of(.Kept)} kept" }
+            say(mut v, "sum", words, x, 30.0, 13.0, BOLD, p.text)
+            x += wide(words, 13.0, BOLD) + 18.0
+        }
+        if gone > 0 { link(mut v, "copy", "copy the last commits", x, 30.0, 13.0, p.dim, .CopyGone(j.id), p) }
+    }
+    for q in j.picks {
+        let high = q.high(w)
+        let can = q.fate is .Open
+        strip(mut v, "p${q.tree.path}", w, high) { mut v =>
+            if can { put(mut v, "tick", 0.0, 0.0, w, high - 2.0) { mut v => hit(mut v, "${if q.on { "keep" } else { "tick" }} ${q.of} ${q.tree.name()}", ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.wash) }, .Tick(j.id, q.tree.path.clone())) } }
+            v.stack("f", ui.Box { h: .Fill }) { mut v =>
+                v.decorative()
+                if can {
+                    block(mut v, "box", 4.0, 7.0, 14.0, 14.0, p.ground, .Some(if q.on { p.red } else { p.edge }))
+                    if q.on { block(mut v, "on", 8.0, 11.0, 6.0, 6.0, p.red, .None) }
+                }
+                let name = clip_mid("${q.of} / ${q.tree.name()}", room(w * 0.6, 13.0))
+                say(mut v, "n", name, 28.0, 19.0, 13.0, BOLD, if can { p.text } else { p.dim })
+                let x = 28.0 + wide(name, 13.0, BOLD) + 14.0
+                if !q.why.is_empty() { say(mut v, "w", clip(q.why, room(w - x - 6.0, 12.0)), x, 19.0, 12.0, TEXT, p.dim) }
+                let (y, i): (f32, u64) = (38.0, 0)
+                for l in q.lines(w) { say(mut v, "l$i", l, 28.0, y, 12.0, TEXT, if q.fate is .Kept { p.amber } else if can && q.losing() { p.red } else { p.dim }); y += 18.0; i += 1 }
+            }
+        }
+    }
+}

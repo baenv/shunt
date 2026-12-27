@@ -149,7 +149,9 @@ priv fn Mail.ended(mut m: Mail, repo: str, news: Vec<shunt.view.News>, deed: boo
     if repo.is_empty() { return }
     m.busy.retain { b => b != repo }
     m.turn += 1
-    if deed && m.open == .Some(repo.clone()) { m.fresh = true }
+    if !deed { return }
+    // A list cleans up in repos that aren't open. Their hearts are read again too.
+    if m.open == .Some(repo.clone()) { m.fresh = true } else if !m.unread.contains(repo) { m.unread.push(repo.clone()) }
 }
 
 /// Does what is asked, one thing at a time in a repo. Several of these run, so a long copy in one repo

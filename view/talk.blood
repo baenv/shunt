@@ -59,6 +59,8 @@ struct Job {
     began: u64 = 0
     answer: str = ""
     offers: Vec<Offer> = []
+    /// What to clean up, when that was asked.
+    picks: Vec<Pick> = []
     /// One of the offers was taken.
     used: bool = false
     /// Go on to resolve this worktree when it's done.
@@ -100,6 +102,7 @@ priv fn State.sheet_high(s: State, w: f32, h: f32) -> f32 {
     if !s.talking || s.jobs.is_empty() { return 0.0 }
     // In a low window the name of what is open still shows.
     let most = if h < LOW { h - BOX - 130.0 } else { std.num.min(h - BOX - LEAST, 360.0) }
+    if s.lists() { most = std.num.min(h - BOX - 130.0, std.num.max(most, s.jobs[s.jobs.len() - 1].high(w - 70.0) + 12.0)) }
     // Not lower than this, so that the page doesn't jump when a short answer follows its question.
     std.num.max(std.num.min(s.sheet_need(w), most), std.num.min(150.0, most))
 }
@@ -111,7 +114,7 @@ priv fn State.sheet_need(s: State, w: f32) -> f32 { let high: f32 = 12.0; for j 
 fn State.leads(s: State) -> bool {
     if !s.talking || s.jobs.is_empty() { return false }
     let j: view Job = s.jobs[s.jobs.len() - 1]
-    !j.busy() && !j.used && j.main() is .Some(_)
+    !j.busy() && (!j.used && j.main() is .Some(_) || j.ticked() > 0)
 }
 
 /// The button that goes on from here, if one does. Answers to a question are all alike.
@@ -123,7 +126,7 @@ priv fn Job.main(j: Job) -> Option<u64> {
 /// What is left of the window for a page.
 fn State.page_high(s: State, w: f32, h: f32) -> f32 {
     if h < 620.0 && s.asks() { return h }
-    if h < LOW { return h - BOX }
+    if h < LOW || s.lists() { return h - BOX }
     h - BOX - s.sheet_high(w, h)
 }
 
@@ -155,7 +158,7 @@ priv fn Job.rows(j: Job, w: f32) -> Vec<(u64, u64)> {
 
 /// As high as `one_job` draws it.
 priv fn Job.high(j: Job, w: f32) -> f32 {
-    (j.asked(w).len() + j.told(w).len()).to_f32() * 20.0 + (if j.busy() { AT_WORK } else { 0.0 }) + j.rows(w).len().to_f32() * (TALL + 10.0) + (if j.landed is .Some(_) && !j.busy() { TALL + 10.0 } else { 0.0 }) + 14.0
+    (j.asked(w).len() + j.told(w).len()).to_f32() * 20.0 + (if j.busy() { AT_WORK } else { 0.0 }) + j.list_high(w) + j.rows(w).len().to_f32() * (TALL + 10.0) + (if j.landed is .Some(_) && !j.busy() { TALL + 10.0 } else { 0.0 }) + 14.0
 }
 
 /// The words of an answer, and the commands in it: `[[merge fix/login]]` is `("merge", "fix/login")`.
@@ -207,19 +210,29 @@ priv fn State.offer(s: State, repo: str, verb: str, rest: str) -> Vec<Offer> {
     []
 }
 
+const COLUMNS: str = "name | path | uncommitted files | commits only there | ignored files only there | commits the main checkout lacks | commits it lacks itself | whether main has its changes under other commits | whether shunt would remove it, or why not | when it was last committed to | last commit | names of its uncommitted and ignored files"
+
+/// A worktree in a line for Claude.
+priv fn State.row(s: State, t: Tree) -> str {
+    let names = [f.clone() for f in t.files]
+    names.append_move([f.clone() for f in t.some])
+    "${t.name()} | ${t.path} | ${t.dirty} | ${t.alone} | ${t.only} | ${t.ahead} | ${t.behind} | ${if t.landed { "yes" } else { "no" }} | ${if t.can_go() { "yes" } else { "no, ${t.kept()}" }} | ${if t.last == 0 { "unknown" } else { ago(t.last, s.wall) }} | ${t.subject} | ${std.text.join(names, ", ")}\n"
+}
+
 /// Everything Claude has to know about the window to answer.
 priv fn State.brief(s: State, words: str) -> str {
     let out = ""
     if s.page() is .Some(i) {
         let h: view Heart = s.hearts[i]
         out.push("The repo that is open: ${h.name}, at ${h.path}. Its main checkout has the branch ${h.into}.\n")
-        out.push("Its worktrees, as name | path | uncommitted files | commits only there | ignored files only there | ahead of ${h.into} | behind it | whether shunt would remove it | last commit:\n")
-        for t in h.trees { out.push("${t.name()} | ${t.path} | ${t.dirty} | ${t.alone} | ${t.only} | ${t.ahead} | ${t.behind} | ${if t.can_go() { "yes" } else { "no" }} | ${t.subject}\n") }
+        out.push("Its worktrees, as $COLUMNS:\n")
+        for t in h.trees { out.push(s.row(t)) }
         if s.open() is .Some(k) { out.push("The worktree that is open now: ${h.trees[k].name()}\n") }
         if !s.no.is_empty() { out.push("What was just refused there: ${std.text.join(s.no, " ")}\n") }
     } else {
-        out.push("The first page is open, with every repo. As name | path | worktrees | those that hold work | those that can go:\n")
-        for h in s.hearts { if !h.trees.is_empty() { out.push("${h.name} | ${h.path} | ${h.trees.len()} | ${h.held()} | ${h.going()}\n") } }
+        out.push("The first page is open, with every repo. Under each repo are its worktrees, as $COLUMNS:\n")
+        for h in s.hearts { if !h.trees.is_empty() { out.push("\nrepo ${h.name}, at ${h.path}, whose main checkout has the branch ${h.into}\n"); for t in h.trees { out.push(s.row(t)) } } }
+        if s.looking { out.push("The app is still looking for repos, so some may be missing.\n") }
     }
     let here = s.repo.clone() ?? ""
     let past = [j.clone() for j in s.jobs if j.repo == here && !j.busy()]
@@ -228,6 +241,9 @@ priv fn State.brief(s: State, words: str) -> str {
     out.push("\nThe request:\n$words")
     out
 }
+
+/// The id of the latest request.
+pub fn State.last_ask(s: State) -> u64 { s.last_id }
 
 /// Where Claude Code comes from.
 pub const SITE: str = "claude.com/claude-code"
@@ -326,6 +342,7 @@ fn State.told(mut s: State, id: u64, said: Said) {
                 // A question goes with the words, its answers become the buttons.
                 if c.0 == "ask" { let q = std.text.trim(std.text.split(c.1, "|")[0].clone()); s.jobs[j].answer = if s.jobs[j].answer.is_empty() { q } else { "${s.jobs[j].answer}\n$q" } }
                 if c.0 == "commit" { let p = std.text.split(c.1, "|"); if p.len() > 1 { s.jobs[j].answer.push("\ncommit message: ${std.text.trim(p[1].clone())}"); if p.len() > 2 { s.jobs[j].answer.push("\nfiles: ${std.text.join([std.text.trim(x) for x in p[2..p.len()]], ", ")}") } } }
+                if c.0 == "clean" { s.pick(j, c.1) }
                 for o in s.offer(s.jobs[j].repo, c.0, c.1) { if s.jobs[j].offers.len() < 8 { s.jobs[j].offers.push(o.clone()) } }
             }
             s.jobs[j].answer = std.text.trim(s.jobs[j].answer)
@@ -346,10 +363,10 @@ fn State.told(mut s: State, id: u64, said: Said) {
         .End { ok, words } => {
             let stopped = s.jobs[j].step == "stopping" && !ok
             s.jobs[j].stage = if stopped { .Stopped } else if ok { .Done } else { .Failed }
-            if !ok { s.jobs[j].offers = [] }
+            if ok { s.weigh_picks(j) } else { s.jobs[j].offers = []; s.jobs[j].picks = [] }
             if stopped { s.jobs[j].answer = "stopped. nothing was changed." }
             else if !words.is_empty() { s.jobs[j].answer = if s.jobs[j].answer.is_empty() { words.clone() } else { "${s.jobs[j].answer}\n$words" } }
-            else if s.jobs[j].answer.is_empty() && s.jobs[j].offers.is_empty() { s.jobs[j].answer = if ok { "done." } else { "Claude stopped before it was done. nothing was changed." } }
+            else if s.jobs[j].answer.is_empty() && s.jobs[j].offers.is_empty() && s.jobs[j].picks.is_empty() { s.jobs[j].answer = if ok { "done." } else { "Claude stopped before it was done. nothing was changed." } }
             s.jobs[j].step = ""
             if s.jobs[j].stage is .Failed && (s.jobs[j].mends || !s.jobs[j].prompt.is_empty()) {
                 if words.contains(SITE) { s.jobs[j].offers.push(Offer { label: "copy the address", deed: .Copy("https://$SITE") }) }
@@ -451,6 +468,7 @@ priv fn one_job(mut v: ui.View<Msg>, s: State, j: Job, newest: bool, w: f32, p: 
         strip(mut v, "a$k", w, 20.0) { mut v => say(mut v, "t", q, 0.0, 15.0, 13.0, TEXT, if j.stage is .Failed { p.amber } else if newest { p.body } else { p.dim }) }
         k += 1
     }
+    one_list(mut v, j, newest, w, p)
     for r in j.rows(w) {
         strip(mut v, "o${r.0}", w, TALL + 10.0) { mut v =>
             let x: f32 = 0.0

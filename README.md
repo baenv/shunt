@@ -91,7 +91,7 @@ it keeps the rules of the command. before it deletes work it names it, and it re
 
 when a merge is refused, press **resolve**. it finds out what's in the way. files in the main checkout that aren't committed are offered as a commit, just those. a conflict is settled by Claude in a scratch copy, and the fork gets the result only when no conflict is left. you can undo it, and main isn't touched until you press merge.
 
-the box at the foot asks Claude about the repo that's open, in any language. it reads, and has no shell. a merge, a commit or a removal it suggests is a button that you press. it needs [Claude Code](https://claude.com/claude-code). your question goes to Claude with the code it reads and changes that aren't committed, never what's in an `.env`. without it the rest works the same.
+the box at the foot asks Claude about the repo that's open, or on the first page about all of them, in any language. it reads, and has no shell. ask it to clean up and you get one list over every repo, with a line on what each fork would lose. what loses nothing is ticked, you tick the rest, and one press does them all. a merge, a commit or a removal it suggests is a button that you press. it needs [Claude Code](https://claude.com/claude-code). your question goes to Claude with the names of your forks and the files in them, the code it reads and changes that aren't committed, never what's in an `.env`. without it the rest works the same.
 
 macOS asks before an app reads Desktop, Documents or Downloads. it looks there last. other disks and network folders are skipped. it doesn't run `shunt.build` after a merge.
 

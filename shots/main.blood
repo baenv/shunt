@@ -35,6 +35,21 @@ fn pose(name: str, mut q: Shoot) -> bool {
     match name {
         "vault" => { q.frames(68); return true }
         "askvault" => { q.frames(68); q.ask("cái nào xóa được mà không mất gì?", [.Text("ba repo có worktree xóa được: storefront có hai, billing-api một, data-pipeline hai. lớn nhất là old-tax-rules, 5 GB.\n[[open billing-api]]\n[[open data-pipeline]]"), .End { ok: true, words: "" }]); q.frames(1); return true }
+        "clean" | "cleaning" | "cleaned" | "cleanmany" => {
+            q.frames(68)
+            if name == "cleanmany" { crowd(mut q.s) }
+            let lines = "năm fork có vẻ đã xong. tôi bỏ qua retry-webhooks và dark-theme, vì cả hai còn file chưa commit và vừa sửa vài giờ trước."
+            if name == "cleanmany" { for t in q.s.hearts[0].trees { lines.push("\n[[clean ${t.path} | remove | có vẻ đã xong]]") } } else {
+                for x in ["$shop.shunt/upgrade-react | remove | main đã có hết", "$bill.shunt/old-tax-rules | remove | 12 ngày không đụng tới", "/Users/you/work/data-pipeline.shunt/dedupe | remove | đã merge", "$shop.shunt/checkout-redesign | remove | có vẻ đã bỏ", "$shop.shunt/search-ranking | merge | xong, đã commit hết"] { lines.push("\n[[clean $x]]") }
+            }
+            q.ask("cleanup all fork that already done", [.Text(lines), .End { ok: true, words: "" }])
+            for _ in 0..2 { for o in std.mem.replace<Vec<shunt.view.Order>>(mut q.s.out, []) { if o is .Weigh { .. } { q.s.invent(o) } } }
+            let id = q.s.last_ask()
+            if name == "cleaning" || name == "cleaned" { q.go(.TickAll(id, true)); q.go(.Tick(id, "$shop.shunt/checkout-redesign")); q.go(.Clean(id)) }
+            if name == "cleaned" { for o in std.mem.replace<Vec<shunt.view.Order>>(mut q.s.out, []) { q.s.invent(o) } }
+            q.frames(1)
+            return true
+        }
         "scanning" => { q.s.looking = true; q.s.looked = 0; q.s.place = "/Users/you/code"; q.s.hearts.truncate(12); q.frames(50); return true }
         "came1" | "came2" | "came3" | "came4" | "came5" => {
             q.s.welcome = .Some(0); q.s.looking = true

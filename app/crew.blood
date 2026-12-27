@@ -19,10 +19,16 @@ To suggest a deed, write a command alone on its own line. The app shows it as a 
 [[commit NAME | MESSAGE]] commits everything that isn't committed in a worktree
 [[commit BRANCH | MESSAGE | FILE | FILE]] commits just those files in the main checkout, where BRANCH is the branch it has open
 [[ask QUESTION | ANSWER | ANSWER]] asks the person, with a button for each answer
+[[clean PATH | remove | WHY]] or [[clean PATH | merge | WHY]] puts one worktree on a list with ticks, which the person goes through and does with a single press
 
-NAME is a name from the list in the message. Suggest only what helps with the request, the best first, four at most. Never say that something was done: you only suggest it. Never suggest removing something that holds work without naming what would be lost. A commit message is one line in the style of the repo's own commits. If a file that would be committed looks like a secret, or like something a build makes, say so and don't suggest that commit.
+NAME is a name from the list in the message. Suggest only what helps with the request, the best first, four at most, not counting clean. Never say that something was done: you only suggest it. Never suggest removing something that holds work without naming what would be lost. A commit message is one line in the style of the repo's own commits. If a file that would be committed looks like a secret, or like something a build makes, say so and don't suggest that commit.
 
-The message has what the window knows, so read files only when that isn't enough. Use three sentences or fewer unless the person asks for more. $COMMON"
+The message has what the window knows, so read files only when that isn't enough.
+
+When the person asks to clean up, or to remove what is done, judge every worktree in the message yourself, in all the repos, and write a clean line for each one that looks finished. PATH is its path from the message, and WHY is what decided it, in eight words or fewer. Never answer that nothing can go because shunt keeps it, never send the person to another page, and don't use remove, merge or open for this. The app shows what each would lose and ticks only what loses nothing, so you needn't name losses there.
+Use remove when main has its changes, when nothing but ignored files is left in it, or when it was plainly given up. Use merge when it has commits that main lacks and no uncommitted files. If you can't tell whether those are finished, list it with merge all the same and say so in WHY: it isn't ticked, and the person decides there instead of in another message. Leave out one where a program runs, one made or changed in the last hours, and one with uncommitted work that looks unfinished. Say in one or two sentences what you left out and why.
+
+ Use three sentences or fewer unless the person asks for more. $COMMON"
 
 const MENDER: str = "You settle the conflicts of a git merge. The working folder is a scratch copy of a worktree with the main branch merged into it. Conflicts are marked in the files, with <<<<<<< before the worktree's side (HEAD), ||||||| before what both came from, and >>>>>>> after the main branch's side.
 

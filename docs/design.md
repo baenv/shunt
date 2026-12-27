@@ -60,6 +60,13 @@ foot. What differs is what Claude may do.
   or for a commit message (no tools at all, it gets the diff). Two threads do that, so the hands stay free. `.env*` can't be
   read and `.git` can't be written, not even in the scratch: git would follow a changed `.git` file anywhere.
 - `view/talk.blood`: the box, the requests and the buttons.
+- `view/clean.blood`: the list that a request to clean up ends in.
+
+A clean-up is one list and one press. On the first page Claude gets every worktree of every repo, as on a repo's own page, but
+still no tools. It writes `[[clean PATH | remove or merge | WHY]]` for each that looks finished. Claude picks the rows, shunt says
+what each would lose: all that `shunt clean` would keep is weighed first, and goes only with the print of what its row showed.
+Ticked from the start is just what `shunt clean` would remove. Where a program runs no tick is possible. What came of each stands in
+its row. Rejected: removing without a press, as Claude judges by names and dates, and a wrong guess there costs work.
 
 Claude's words can hold lines such as `[[merge NAME]]`. Each becomes a button. Rejected: running them at once, as marrow
 does with its own commands. There they move a window, here they would move `main`, and text in a repo could ask for it.

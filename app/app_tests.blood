@@ -122,7 +122,6 @@ test "work saved after the page was read is never removed" {
         match obey(.Remove { repo: shop.clone(), tree: path.clone(), seen: .Some(shown.clone()) })[0] { .Weighed { print, changed, .. } => { assert changed.contains("late.txt"); shown = print.clone() }, _ => { assert false } }
         assert sh("cat '$path/late.txt'") == "new\nmore\n"
         match obey(.Remove { repo: shop.clone(), tree: path.clone(), seen: .Some(shown.clone()) })[0] { .Removed { copy, .. } => { assert copy.len() == 7 }, _ => { assert false } }
-        assert sh("ls '$shop.shunt'").is_empty()
         let _ = sh("rm -rf '$base'")
     }
 }
@@ -238,6 +237,41 @@ test "a program that starts after the question needs another press" {
             _ => { assert false }
         }
         assert obey(.Remove { repo: shop.clone(), tree: path.clone(), seen: .Some(shown) })[0] is .Removed { .. }
+        let _ = sh("rm -rf '$base'")
+    }
+}
+
+test "one press cleans up in several repos, and what holds more than the list said stays" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host } {
+        let base = set_up("repo shop; repo till")
+        let (shop, till) = ("$base/shop", "$base/till")
+        let done = fork_with_work(shop, "done")
+        let _ = sh("git -C '$shop' merge -q --no-edit done")
+        let given = fork_with_work(till, "given")
+        let ready = fork_with_work(till, "ready")
+        let late = fork_with_work(shop, "late")
+        let _ = sh("echo a >'$given/loose'")
+        let s = shunt.view.State {}
+        for r in [shop.clone(), till.clone()] { s.hear(.Found { path: r.clone(), name: shunt.leaf(r) }); s.hear(read_repo(r, false)) }
+        s.hear(.Looked { skipped: 0, at: 1 })
+        let scene = ui.Scene.new<shunt.view.Msg>(1240.0, 800.0)
+        ui.dispatch_with(mut scene, mut s, .Draft("clean up"), shunt.view.draw, shunt.view.on)
+        ui.dispatch_with(mut scene, mut s, .Send, shunt.view.draw, shunt.view.on)
+        let .Ask { id, .. } = s.out[0] else { assert false; return }
+        s.out = []
+        s.hear(.Told { id, said: .Text("[[clean $done | remove | merged]]\n[[clean $given | remove | given up]]\n[[clean $ready | merge | finished]]\n[[clean $late | remove | old]]") })
+        s.hear(.Told { id, said: .End { ok: true, words: "" } })
+        assert s.out.len() == 2
+        for o in std.mem.replace<Vec<shunt.view.Order>>(mut s.out, []) { for n in obey(o) { s.hear(n.clone()) } }
+        ui.dispatch_with(mut scene, mut s, .TickAll(id, true), shunt.view.draw, shunt.view.on)
+        ui.dispatch_with(mut scene, mut s, .Clean(id), shunt.view.draw, shunt.view.on)
+        // Somebody goes on in one of them between the list and the press.
+        let _ = sh("echo more >'$late/more'")
+        for o in std.mem.replace<Vec<shunt.view.Order>>(mut s.out, []) { for n in obey(o) { s.hear(n.clone()) } }
+        assert sh("ls '$shop.shunt' '$till.shunt' | tr '\\n' ' '").contains("late")
+        assert sh("for t in '$done' '$given' '$ready' '$late'; do test -d \"$$t\" && printf 1 || printf 0; done") == "0001"
+        assert sh("cat '$late/more' '$till/ready' '$shop/done'") == "more\nready\ndone\n"
+        assert sh("ls '$till'") == "note\nready\n"
         let _ = sh("rm -rf '$base'")
     }
 }

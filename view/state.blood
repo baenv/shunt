@@ -142,6 +142,8 @@ const HOME: u64 = 30
     Frame, Listen, Into(str), Pick(str), Close, Find(str), Typing(bool), Seek, Wheel(f32, f32), At(str, f32), Near(str)
     Name, Naming(str), Make, Merge, Remove, Sure, Keep, Sweep, Finder, Terminal, CopyPath, CopyHand, CopySaid, Hush, Look
     Draft(str), Send, Chat, Talk, Skip, Stop(u64), Take(u64, u64), Unland(u64), Resolve, Commit
+    /// The list of what to clean up: one row, all of them, and do what is ticked.
+    Tick(u64, str), TickAll(u64, bool), Clean(u64), CopyGone(u64)
 }
 
 pub struct State {
@@ -276,8 +278,18 @@ priv fn arrange(old: Vec<Tree>, move new: Vec<Tree>) -> Vec<Tree> {
     out
 }
 
-/// Takes in what the app has to tell.
+/// Takes in what the app has to tell. What a list asked for is told in its rows, and nowhere else.
 pub fn State.hear(mut s: State, move n: News) {
+    let was = s.said.clone()
+    // The panel may have asked about the same worktree.
+    let asked = if n is .Weighed { tree, .. } { s.work(tree.path) == "looking" } else { false }
+    let mine = s.settle(n)
+    s.take_in(move n, mine && !asked)
+    if mine { s.said = was }
+}
+
+/// `quiet` when no question should open.
+priv fn State.take_in(mut s: State, move n: News, quiet: bool) {
     match move n {
         .At(place) => { s.place = move place }
         .Found { path, name } => { if s.index(path) is .Some(i) { s.hearts[i].gone = false } else { s.hearts.push(Heart { path, name }) } }
@@ -335,7 +347,7 @@ pub fn State.hear(mut s: State, move n: News) {
             let i = s.index(repo) ?? return
             if s.hearts[i].trees.find_index({ t => t.path == tree.path }) is .Some(k) { let own = s.hearts[i].trees[k].own; s.hearts[i].trees[k] = tree.clone(); s.hearts[i].trees[k].own = own }
             // The person may have gone on to another one meanwhile.
-            if s.chosen != .Some(tree.path.clone()) { return }
+            if quiet || s.chosen != .Some(tree.path.clone()) { return }
             if !tree.bars.is_empty() { s.bar(tree.bars); return }
             s.ask = if !tree.busy.is_empty() || tree.dirty + tree.only + tree.lost() > 0 { .Lose { tree, print, changed } } else { .Plain }
             s.asked = true
@@ -565,6 +577,10 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Talk => { s.talking = !s.talking }
         .Stop(id) => s.halt(id)
         .Take(id, k) => if s.take(id, k) is .Some(m) { return on(mut s, m.clone(), move cmds) }
+        .Tick(id, tree) => s.tick(id, tree)
+        .TickAll(id, yes) => s.tick_all(id, yes)
+        .Clean(id) => s.clean(id)
+        .CopyGone(id) => s.out.push(.Copy(s.gone_from(id)))
         .Unland(id) => {
             let j = s.jobs.find_index({ j => j.id == id }) ?? return move cmds
             if !s.work(s.jobs[j].tree).is_empty() { return move cmds }

@@ -418,3 +418,100 @@ test "a program alone gets a question with the print that named it" {
     q.go(.Sure)
     match q.s.out[0] { .Remove { seen, .. } => { assert seen == .Some(["running\t sleep (42)"]) }, _ => { assert false } }
 }
+
+/// Asks on the first page, and Claude says `text`.
+priv fn Seat.told(mut q: Seat, words: str, text: str) -> u64 {
+    q.go(.Draft(words.clone()))
+    q.go(.Send)
+    let id = q.last()
+    q.s.hear(.Told { id, said: .Start })
+    q.s.hear(.Told { id, said: .Text(text.clone()) })
+    q.s.hear(.Told { id, said: .End { ok: true, words: "" } })
+    q.draw()
+    id
+}
+
+/// Answers all orders with made-up news, as `--sample` does.
+priv fn Seat.serve(mut q: Seat) { for o in std.mem.replace<Vec<Order>>(mut q.s.out, []) { q.s.invent(o) }; q.draw() }
+
+const SHOP: str = "/Users/you/code/storefront.shunt"
+const BILL: str = "/Users/you/code/billing-api.shunt"
+
+test "on the first page Claude sees every worktree of every repo" {
+    let q = seat(1240.0, 800.0)
+    q.go(.Draft("clean up"))
+    q.go(.Send)
+    let .Ask { prompt, repo, .. } = q.s.out[0] else { assert false; return }
+    assert repo.is_empty()
+    for h in q.s.hearts { for t in h.trees { assert prompt.contains(t.path) } }
+    assert prompt.contains("fixtures/2025.sqlite")
+}
+
+test "cleaning up is one list over all repos and one press" {
+    for size in [(1240.0f32, 800.0f32), (720.0f32, 520.0f32)] {
+        let q = seat(size.0, size.1)
+        let id = q.told("clean up", "these look done.\n[[clean $SHOP/checkout-redesign | remove | given up]]\n[[clean $SHOP/upgrade-react | remove | main has it]]\n[[clean $BILL/old-tax-rules | remove | old]]\n[[clean $SHOP/search-ranking | merge | finished]]\n[[clean /no/such | remove | x]]\n[[clean $SHOP/upgrade-react | remove | twice]]")
+        let j: view Job = q.s.jobs[0]
+        assert j.answer == "these look done." && j.offers.is_empty() && j.picks.len() == 4
+        // Only what loses nothing is ticked and stands on top, and nothing has been asked for but what the third would lose.
+        assert j.ticked() == 2 && j.picks[2].fate is .Looking && !j.picks[3].on
+        q.go(.Tick(id, "$SHOP/checkout-redesign"))
+        assert q.s.jobs[0].ticked() == 2
+        q.s.out = [o.clone() for o in q.s.out if o is .Weigh { .. }]
+        assert q.s.out.len() == 1
+        q.serve()
+        assert q.s.ask is .Nothing && q.s.jobs[0].picks[2].fate is .Open && !q.s.jobs[0].picks[2].on
+        assert q.s.jobs[0].picks[2].facts().starts_with("loses 3 uncommitted files, 4 commits on no other branch, 12 ignored files: src/checkout/address.tsx")
+        q.go(.TickAll(id, true))
+        assert q.s.jobs[0].does() == "merge 1, remove 3, 1 with work"
+        q.go(.Clean(id))
+        q.go(.Clean(id))
+        // The merge comes last, and what loses work goes with the print of what the row showed.
+        assert q.s.out.len() == 4 && q.s.out[3] is .Merge { .. }
+        let .Remove { seen, .. } = q.s.out[2] else { assert false; return }
+        assert seen is .Some(_)
+        let .Remove { seen: none, repo, .. } = q.s.out[1] else { assert false; return }
+        assert none is .None && repo == "/Users/you/code/billing-api"
+        q.draw()
+        q.serve()
+        assert q.s.jobs[0].picks.all({ x => x.fate is .Gone }) && q.s.said is .None && q.s.busy.is_empty() && q.s.repo is .None
+        assert !q.s.hearts.any({ h => h.trees.any({ t => t.path == "$SHOP/upgrade-react" || t.path == "$BILL/old-tax-rules" }) })
+        q.go(.CopyGone(id))
+        assert q.s.out[0] is .Copy(_)
+    }
+}
+
+test "what changed after the list was read stays, says so and isn't ticked any more" {
+    let q = seat(1240.0, 800.0)
+    let id = q.told("clean up", "[[clean $SHOP/upgrade-react | remove | old]]\n[[clean $SHOP/checkout-redesign | remove | given up]]")
+    q.serve()
+    q.go(.TickAll(id, true))
+    q.go(.Clean(id))
+    let now = q.s.jobs[0].picks[1].tree.clone()
+    now.dirty = 4
+    q.s.hear(.Weighed { repo: "/Users/you/code/storefront", tree: now, print: ["new"], changed: "src/new.ts" })
+    q.s.hear(.Refused { repo: "/Users/you/code/storefront", tree: "$SHOP/upgrade-react", lines: ["kept. this appeared while you looked:", "a.ts"], fix: false })
+    q.draw()
+    let j: view Job = q.s.jobs[0]
+    assert j.picks[1].fate is .Open && !j.picks[1].on && j.picks[1].facts().starts_with("kept, as this changed: src/new.ts. loses 4")
+    assert j.picks[0].fate is .Kept && j.picks[0].note.contains("a.ts") && q.s.busy.is_empty()
+    // A second press goes with what it says now.
+    q.s.out = []
+    q.go(.TickAll(id, true))
+    q.go(.Clean(id))
+    let .Remove { seen, .. } = q.s.out[0] else { assert false; return }
+    assert seen == .Some(["new"]) && q.s.out.len() == 1
+}
+
+test "a worktree where a program runs can't be ticked, and a list never opens a question in the panel" {
+    let q = seat(1240.0, 800.0)
+    let t = q.enter({ t => t.dirty > 0 })
+    let i = q.s.hearts[0].trees.find_index({ x => x.branch == "upgrade-react" }) ?? { assert false; return }
+    q.s.hearts[0].trees[i].busy = "node (4211) is running in it"
+    q.s.hearts[0].trees[i].why = .Holds
+    let id = q.told("clean up", "[[clean $SHOP/upgrade-react | remove | old]]\n[[clean ${t.path} | remove | given up]]\n[[clean ${t.path}/ | remove | x]]")
+    q.serve()
+    q.go(.TickAll(id, true))
+    assert q.s.jobs[0].picks.len() == 2 && q.s.jobs[0].picks[0].fate is .Kept && q.s.jobs[0].ticked() == 1
+    assert q.s.ask is .Nothing && q.s.chosen == .Some(t.path.clone())
+}
