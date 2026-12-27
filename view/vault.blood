@@ -2,6 +2,8 @@
 namespace shunt.view
 
 const SIDE: f32 = 292.0
+/// From this width on that column is there.
+const WIDE: f32 = 900.0
 
 /// Where a heart is, before scrolling.
 @derive(Copy) struct Spot { ix: u64, x: f32, y: f32, size: f32, cw: f32 }
@@ -19,7 +21,7 @@ priv fn head(narrow: bool) -> f32 { if narrow { 126.0 } else { 92.0 } }
 
 /// Where every heart of the vault is. The way into a repo starts from here too.
 fn plan(s: State, w: f32, h: f32) -> Plan {
-    let narrow = w < 900.0
+    let narrow = w < WIDE
     let (left, right): (f32, f32) = (if narrow { 24.0 } else { SIDE }, w - 28.0)
     let cols = std.num.max(((right - left) / 220.0).to_u64(), 2)
     let cw = (right - left) / cols.to_f32()
@@ -80,9 +82,16 @@ fn vault(mut v: ui.View<Msg>, s: State, w: f32, h: f32, p: Look) {
     let top = head(all.narrow)
     if scroll > 0.0 { block(mut v, "cover", if all.narrow { 0.0 } else { all.left }, 0.0, w, top, p.ground, .None) }
     stain(mut v, if all.narrow { 300.0 } else { 420.0 }, if all.narrow { 200.0 } else { 330.0 }, if s.still { 0 } else { s.beat }, p)
-    numbers(mut v, s, all, h, p)
+    if all.narrow { numbers(mut v, s, all, h, p) }
     search(mut v, s, all, p)
     if s.hearts.is_empty() && !s.looking || !s.find.is_empty() && all.large.is_empty() && all.rest.is_empty() { nobody(mut v, s, all, w, h, p) }
+}
+
+/// The column beside the hearts, as high as the window. The answers lie over the hearts and never over this.
+fn side(mut v: ui.View<Msg>, s: State, w: f32, h: f32, p: Look) {
+    v.rect("ground", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.ground) }) })
+    stain(mut v, 420.0, 330.0, if s.still { 0 } else { s.beat }, p)
+    numbers(mut v, s, plan(s, w, h), h, p)
 }
 
 /// The logo, which the torn face has as `*`, and the name.
@@ -123,7 +132,7 @@ priv fn numbers(mut v: ui.View<Msg>, s: State, all: Plan, h: f32, p: Look) {
     say(mut v, "l1", "every repo on this Mac,", 28.0, 116.0, 13.0, TEXT, p.text)
     say(mut v, "l2", "and what it still", 28.0, 138.0, 13.0, TEXT, p.text)
     stamp(mut v, "l3", "holds", 28.0 + wide("and what it still ", 13.0, TEXT), 123.0, p.stamp, p)
-    let _ = para(mut v, "foot", "shunt changes a repo only when you ask. what you ask Claude goes to Claude, with the code it reads. nothing else leaves this Mac.", 28.0, h - 88.0, 226.0, 12.0, TEXT, p.faint)
+    let _ = para(mut v, "foot", "shunt changes a repo only when you ask. what you ask Claude goes to Claude, with the names of forks and files and the code it reads. nothing else leaves this Mac.", 28.0, h - 107.0, 226.0, 12.0, TEXT, p.faint)
     if s.hearts.is_empty() { return }
     let at = 28.0 + std.num.max(50.0, std.num.max(wide("$held", 34.0, COND), wide("$going", 34.0, COND)) + 14.0)
     say(mut v, "held", "$held", 28.0, 204.0, 34.0, COND, p.red)

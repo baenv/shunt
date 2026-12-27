@@ -20,6 +20,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     keys(mut v, s, here, w, h)
     v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.ground), clip_children: true }) }) { mut v =>
         if out > 0.0 { v.stack("vault", ui.Box { h: .Fixed(cut), style: v.style(ui.Style { clip_children: true, opacity: out * ease(s.came.to_f32() / LEAVES.to_f32()), transition: .Snap }) }) { mut v => vault(mut v, s, w, h, p) } }
+        if out > 0.0 && w >= WIDE { v.stack("side", ui.Box { w: .Fixed(SIDE - 4.0), h: .Fill, style: v.style(ui.Style { clip_children: true, opacity: out * ease(s.came.to_f32() / LEAVES.to_f32()), transition: .Snap }) }) { mut v => side(mut v, s, w, tall, p) } }
         if here is .Some(i) {
             if show > 0.0 { v.stack("page", ui.Box { h: .Fixed(cut), style: v.style(ui.Style { clip_children: true, opacity: show, transition: .Snap }) }) { mut v => repo(mut v, s, i, w, h, if moves { ease((t - 0.4) / 0.6) * 0.999 } else { 1.0 }, p) } }
             if moves {

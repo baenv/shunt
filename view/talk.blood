@@ -99,18 +99,21 @@ fn State.asks(s: State) -> bool { s.ask is .Lose { .. } | .Plain | .Sweep { .. }
 /// Below this height the answers lie over the foot of the page, which has no room to give.
 const LOW: f32 = 700.0
 
+/// Where the box and the answers begin. On the first page the column beside the hearts stays free.
+fn State.talk_left(s: State, w: f32) -> f32 { if s.repo is .None && w >= WIDE { SIDE - 28.0 } else { 0.0 } }
+
 /// How high the answers stand over the box: what they need, as long as the page keeps enough.
 priv fn State.sheet_high(s: State, w: f32, h: f32) -> f32 {
     if !s.talking || s.jobs.is_empty() { return 0.0 }
     // In a low window the name of what is open still shows.
     let most = if h < LOW { h - BOX - 130.0 } else { std.num.min(h - BOX - LEAST, 360.0) }
-    if s.lists() { most = std.num.min(h - BOX - 130.0, std.num.max(most, s.jobs[s.jobs.len() - 1].high(w - 70.0) + 12.0)) }
+    if s.lists() { most = std.num.min(h - BOX - 130.0, std.num.max(most, s.jobs[s.jobs.len() - 1].high(w - s.talk_left(w) - 70.0) + 12.0)) }
     // Not lower than this, so that the page doesn't jump when a short answer follows its question.
     std.num.max(std.num.min(s.sheet_need(w), most), std.num.min(150.0, most))
 }
 
 /// How high all the answers are.
-priv fn State.sheet_need(s: State, w: f32) -> f32 { let high: f32 = 12.0; for j in s.jobs { high += j.high(w - 70.0) }; high }
+priv fn State.sheet_need(s: State, w: f32) -> f32 { let high: f32 = 12.0; for j in s.jobs { high += j.high(w - s.talk_left(w) - 70.0) }; high }
 
 /// Whether the latest answer has the button to press next. The one in the panel steps back then.
 fn State.leads(s: State) -> bool {
@@ -395,17 +398,19 @@ priv fn strip(mut v: ui.View<Msg>, key: str, w: f32, h: f32, body: |mut ui.View<
 }
 
 /// The box to ask in, and over it what was asked, the latest first. `h` is the height of the window.
-fn talk(mut v: ui.View<Msg>, s: State, w: f32, h: f32, p: Look) {
+fn talk(mut v: ui.View<Msg>, s: State, all: f32, h: f32, p: Look) {
     if h < 620.0 && s.asks() || s.trip is .Some(_) { return }
-    let high = s.sheet_high(w, h)
+    let high = s.sheet_high(all, h)
+    let left = s.talk_left(all)
+    let w = all - left
     let y = h - BOX - high
-    put(mut v, "talk", 0.0, y, w, high + BOX) { mut v =>
+    put(mut v, "talk", left, y, w, high + BOX) { mut v =>
         v.stack("all", ui.Box { h: .Fill }) { mut v =>
             v.rect("ground", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.ground) }) })
             block(mut v, "edge", 0.0, 0.0, w, 1.0, p.line, .None)
             if high > 0.0 {
                 // What doesn't fit fades out over a line that says so.
-                let more = s.sheet_need(w) > high + 1.0
+                let more = s.sheet_need(all) > high + 1.0
                 let sh = high - (if more { 27.0 } else { 1.0 })
                 put(mut v, "sheet", 28.0, 1.0, w - 56.0, sh) { mut v => v.scroll("said", ui.Box { h: .Fill }) { mut v =>
                     strip(mut v, "top", w - 56.0, 12.0) { mut v => v.decorative() }

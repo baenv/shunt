@@ -558,3 +558,17 @@ test "a list that asks about the worktree in the panel opens no question there" 
     q.s.hear(news.clone())
     assert q.s.asks()
 }
+
+test "on the first page the answers never lie over the column beside the hearts" {
+    for w in [1240.0f32, 900.0, 899.0] {
+        let q = seat(w, 800.0)
+        let _ = q.told("clean up", "[[clean $SHOP/upgrade-react | remove | old]]\n[[clean $BILL/old-tax-rules | remove | old]]")
+        let root = ui.Id.root().child("root")
+        let box = q.w.rect_of(root.child("talk").child("in")) ?? { assert false; return }
+        assert box.x == (if w < WIDE { 0.0 } else { SIDE - 28.0 }) && box.x + box.w == w
+        if w >= WIDE { let s = q.w.rect_of(root.child("side")) ?? { assert false; return }; assert s.h == 800.0 }
+        q.go(.Into("/Users/you/code/storefront"))
+        q.draw()
+        assert (q.w.rect_of(root.child("talk").child("in")) ?? { assert false; return }).x == 0.0
+    }
+}

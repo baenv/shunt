@@ -8,7 +8,8 @@ const HELP: str = "shunt-app: every repo on this computer as a heart, and its wo
 
 It looks below your home folder and keeps no list. It removes a worktree only when you
 press a button, by the same rules as shunt done. What you ask Claude goes to Claude Code,
-with what it reads of that repo. Nothing else is sent anywhere.
+with the names of your forks and of files in them, and what it reads of a repo. Nothing
+else is sent anywhere.
 "
 
 shareable extern service Screen { fn sight() -> u32 = "shunt_sight" }

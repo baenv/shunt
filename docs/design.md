@@ -76,7 +76,8 @@ Files in the way are named by shunt, not by Claude, and the button carries exact
 Without Claude Code the commit gets a plain message, and the button is there all the same.
 
 The answers take the height they need, up to what leaves the page 468 points. In a window lower than 700 they lie over the
-foot of the page, which keeps its first 130 points and so its name.
+foot of the page, which keeps its first 130 points and so its name. On the first page they begin where the hearts do, and the
+column beside those, with what the whole Mac holds, stays free. A repo's page has no such column.
 
 The refusal and "resolve" stay in the panel until nothing is in the way, so it never offers a merge that would be refused again.
 One button at a time is solid red: the latest answer's when it goes on from here, else the panel's. Answers to a question are
