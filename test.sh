@@ -92,6 +92,31 @@ git config --unset shunt.rebuilt
 ok "clean keeps a changed database" '"$shunt" clean 2>&1 | grep -q "kept k: 1 files that git ignores are only here: a.db" && [ -f "$k/a.db" ]'
 ok "merge says it has it, and keeps the fork" 'refuses "but kept .k.: 1 files that git ignores" merge k && [ -f "$k/a.db" ]'
 ok "--force takes it" '"$shunt" done k --force 2>/dev/null && [ ! -e "$k" ]'
+# Files that come in with an old time, while main has a newer one of that name.
+mkdir "$base/in"; for n in a.db film; do echo mine >"$base/in/$n"; touch -t 202001010000 "$base/in/$n"; done
+"$shunt" new k --copy >/dev/null 2>&1; cp -p "$base/in/a.db" "$base/a.db"; mv "$base/a.db" "$k/a.db"
+ok "done keeps an old file that was moved in" 'refuses "only here: a.db" done k && [ "$(cat "$k/a.db")" = mine ]'
+rm "$k/a.db"; cp -p "$base/in/a.db" "$k/a.db"
+ok "or copied in with its time" 'refuses "only here: a.db" done k && [ "$(cat "$k/a.db")" = mine ]'
+"$shunt" done k --force 2>/dev/null; mkdir "$base/old"; cp -p "$base/in/film" "$base/old/film"; sleep 1
+"$shunt" new k --copy >/dev/null 2>&1; rm -r "$k/out/old"; mv "$base/old" "$k/out/old"
+ok "or in a folder that was moved in" 'refuses "only here: out/old/film" done k && [ "$(cat "$k/out/old/film")" = mine ]'
+"$shunt" done k --force 2>/dev/null
+
+# Names that are nearly the same.
+"$shunt" new a-b --copy >/dev/null 2>&1
+ok "a/b isn't the fork of a-b" 'refuses "its folder has the branch .a-b." done a/b && refuses "no fork .a/b." merge a/b && [ -d "$m.shunt/a-b" ]'
+"$shunt" done a-b 2>/dev/null; "$shunt" new a/b --copy >/dev/null 2>&1
+ok "a branch a doesn't pass for made" 'refuses "a/b" new a && [ ! -e "$m.shunt/a" ]'
+git tag a; ok "nor does a tag" 'refuses "a/b" new a && [ ! -e "$m.shunt/a" ]'; git tag -d a >/dev/null
+ok "the folder's name does for a/b" '"$shunt" done a-b 2>/dev/null && [ ! -e "$m.shunt/a-b" ]'
+
+# A hook that fails.
+printf '#!/bin/sh\nexit 1\n' >.git/hooks/post-checkout; chmod +x .git/hooks/post-checkout
+ok "a hook that fails leaves nothing" 'refuses "a git hook" new hooked --copy && [ ! -e "$m.shunt/hooked" ] && ! git rev-parse -q --verify hooked >/dev/null'
+git config core.sparseCheckout true
+ok "nor in a sparse checkout" 'refuses "a git hook" new hooked --copy && [ ! -e "$m.shunt/hooked" ] && ! git rev-parse -q --verify hooked >/dev/null'
+git config --unset core.sparseCheckout; rm .git/hooks/post-checkout
 
 # A branch that only a remote has.
 git checkout -q -b there; git commit -q --allow-empty -m there; git checkout -q main
@@ -141,7 +166,9 @@ if [ "$(uname)" = Darwin ]; then
   head -c 30000000 /dev/urandom >target/shared; "$shunt" new sized >/dev/null 2>&1; head -c 20000000 /dev/urandom >"$c/sized/target/own"; sync
   ok "ls --size counts what a fork holds alone" '"$shunt" ls --size | grep "○ sized" | grep -Eq "  2[0-9] MB  it has no commits yet"'
   ok "map has the size" '"$shunt" map | grep -Eq "\"own\":2[0-9]{7}[,}]"'
-  "$shunt" done sized --force 2>/dev/null
+  head -c 50000000 /dev/urandom >"$base/outside"; ln "$base/outside" "$c/sized/target/linked"; sync
+  ok "a file with a link elsewhere gives nothing back" '"$shunt" ls --size | grep "○ sized" | grep -Eq "  2[0-9] MB"'
+  "$shunt" done sized --force 2>/dev/null; rm "$base/outside"
 fi
 
 if git worktree add -q --orphan -b unborn "$base/unborn" 2>/dev/null; then

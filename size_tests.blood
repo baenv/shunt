@@ -1,6 +1,6 @@
 namespace shunt
 
-priv fn piece(clone: u64, file: u64, held: u64, freed: u64) -> Piece { Piece { clone, file, held, freed, sharers: 2 } }
+priv fn piece(clone: u64, file: u64, held: u64, freed: u64) -> Piece { Piece { clone, file, links: 1, held, freed, sharers: 2 } }
 
 test "counts only what one checkout holds alone" {
     let main: Vec<Piece> = [piece(1, 1, 100, 0), piece(2, 2, 50, 50)]
@@ -13,9 +13,14 @@ test "counts only what one checkout holds alone" {
 test "clones and links inside one checkout count once" {
     // cargo clones its own files, and each alone would give back nothing
     assert own_bytes([[], [piece(1, 1, 60, 0), piece(1, 2, 60, 0)]]) == [0, 60]
-    assert own_bytes([[], [piece(1, 1, 60, 60), piece(1, 1, 60, 60)]]) == [0, 60]
+    let linked = Piece { links: 2, ..piece(1, 1, 60, 60) }
+    assert own_bytes([[], [linked, linked]]) == [0, 60]
+    // Its other link is outside every checkout, also when a clone of it comes before or after.
+    assert own_bytes([[], [linked]]) == [0, 0]
+    assert own_bytes([[], [linked, piece(1, 2, 60, 0)]]) == [0, 0]
+    assert own_bytes([[], [piece(1, 0, 60, 0), linked]]) == [0, 0]
     // A third one, outside every checkout, keeps the blocks.
-    let kept = Piece { clone: 1, file: 1, held: 60, freed: 0, sharers: 3 }
+    let kept = Piece { clone: 1, file: 1, links: 1, held: 60, freed: 0, sharers: 3 }
     assert own_bytes([[], [kept, Piece { file: 2, ..kept }]]) == [0, 0]
 }
 

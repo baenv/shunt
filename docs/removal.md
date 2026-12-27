@@ -11,6 +11,11 @@ works in it, and one that was squashed or rebased into main is seen as merged, u
   folder, or a `.code-workspace` that lists several. Links are resolved. Neither system shows another user's open files, so for those `ps` gives the command line. What stays unseen: such
   a program that doesn't name the path, a container that mounts the fork, and an editor of another make with no file open.
 - **One rule**: `held_at` judges, for everybody. `ls`, `map`, `clean` and the app read `kept`.
+- **Ignored files**: one is the untouched clone if it has the time and size of the main checkout's. If main wrote its own since,
+  the fork's must be older than the fork and than main's, and its ctime must lie between the making of the worktree and
+  `shunt-filled`, which `new` writes last in git's folder for the worktree. The time alone isn't enough: `mv`, `cp -p` and
+  archives keep it. An upper bound alone isn't either: files in a folder that is moved in keep their ctime. A worktree without
+  `shunt-filled` keeps such files.
 - **Landed**, asked only if the head isn't an ancestor of main's. Git's own `merge-tree` answers, which touches no file.
   No change between the merge base and the head means not landed, and so do several merge bases.
   Git guesses renames by likeness, and can take a config for its copy. So all of the work is there only if the merge

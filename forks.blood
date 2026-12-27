@@ -16,6 +16,9 @@ pub struct Repo {
     all: Vec<Worktree>
 }
 
+/// An empty file in git's folder for the worktree. Its time says when `new_fork` had put everything in.
+const FILLED: str = "shunt-filled"
+
 /// How many `cp` run at once.
 const COPIES: u64 = 4
 
@@ -28,7 +31,10 @@ fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Stop }
     }
     for a in args { cmd.args.push(a.clone()) }
     let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail Stop { message: "can't run git. is it installed?" } }
-    if out.status != std.sys.Exit.Code(0) { fail Stop { message: out.stderr.trim() } }
+    if out.status != std.sys.Exit.Code(0) {
+        let said = out.stderr.trim()
+        fail Stop { message: if said.is_empty() { "git ${args[0]} failed and didn't say why. a git hook may have stopped it" } else { said } }
+    }
     out.stdout.clone()
 }
 
@@ -134,15 +140,15 @@ pub fn new_fork(repo: Repo, branch: str, skip: Vec<str>, full: bool) -> Made
     let path = "${repo.home}/${folder_of(branch)}"
     if exists(path)? { fail Stop { message: "$path is there already" } }
     std.sys.Fs.make_dir_all(repo.home) catch { e => fail Stop { message: "$e" } }
-    let known = !git(repo.main, ["for-each-ref", "--format=%(refname)", "refs/heads/$branch"])?.is_empty()
+    let known = holds(repo.main, ["show-ref", "--verify", "--quiet", "refs/heads/$branch"])
     let follows = if known { "" } else { remote_branch(repo, branch)? }
     let common = git(repo.main, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?.trim()
     let shares = can_share("$common/HEAD", "${repo.home}/.probe-${folder_of(branch)}")
     let sparse = (git(repo.here, ["config", "--type=bool", "--get", "core.sparseCheckout"]) ?? "").trim() == "true"
     // Only macOS keeps a file's times when it clones it, and without them there's little to win.
     let whole = shares && !sparse && std.os.target() is .MacOs
-    let args: Vec<str> = ["worktree", "add", "--quiet"]
-    if whole { args.push("--no-checkout") }
+    // fill writes the files. A hook that fails there takes the fork away again, but here git would leave it.
+    let args: Vec<str> = ["worktree", "add", "--quiet", "--no-checkout"]
     if known {
         args.push(path.clone())
         args.push(branch.clone())
@@ -182,7 +188,7 @@ priv fn remote_branch(repo: Repo, branch: str) -> str needs { std.sys.Process } 
 priv fn fill(repo: Repo, path: str, skip: Vec<str>, full: bool, shares: bool, whole: bool) -> Made
     needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { Stop } {
     let made = Made { path: path.clone(), follows: "", cloned: [], rebuilt: 0, left: [] }
-    if whole { check_out(repo.here, path)? }
+    if whole { check_out(repo.here, path)? } else { let _ = git(path, ["checkout", "--quiet", "--force"])? }
     let jobs: Vec<std.sys.Command> = []
     for item in ignored(repo.here)? {
         let folder = item.ends_with("/")
@@ -211,6 +217,8 @@ priv fn fill(repo: Repo, path: str, skip: Vec<str>, full: bool, shares: bool, wh
         if r.status != std.sys.Exit.Code(0) { fail Stop { message: "the clone failed, so the fork is gone again. ${r.stderr.trim()}" } }
     }
     if whole { made.rebuilt = unbind_cargo(repo.here, path, made.cloned)? }
+    let own = git(path, ["rev-parse", "--absolute-git-dir"])?.trim()
+    std.sys.write_text("$own/$FILLED", "") catch { e => fail Stop { message: "$e" } }
     made
 }
 
@@ -324,10 +332,15 @@ priv fn bars(repo: Repo, w: Worktree) -> str needs { std.sys.Process, std.sys.Fs
     ""
 }
 
-/// The fork called `name`.
+/// The fork called `name`: its branch, or its folder. `a/b` and `a-b` share a folder, so `a/b` isn't the fork of `a-b`.
 priv fn find_fork(repo: Repo, name: str) -> Fork needs { std.sys.Process, std.sys.Fs } fails { Stop } {
     let path = "${repo.home}/${folder_of(name)}"
-    for w in worktrees(repo, false)? { if w.path == path || w.branch == name && w.path == disk_path(path) { return look(repo, w)? } }
+    for w in worktrees(repo, false)? {
+        if w.branch == name && w.path == disk_path(path) { return look(repo, w)? }
+        if w.path != path { continue }
+        if w.branch == name || w.branch.is_empty() || name == leaf(path) { return look(repo, w)? }
+        fail Stop { message: "no fork '$name'. its folder has the branch '${w.branch}'. if you mean that one, call it ${leaf(path)}" }
+    }
     fail Stop { message: "no fork '$name'. see: shunt ls" }
 }
 
@@ -762,6 +775,7 @@ priv fn show_only(files: Vec<str>) -> str {
 
 /// Ignored files that were made or changed in the fork at `path`, but for those a build can make
 /// again. A clone keeps its times, so what nobody touched has the time it has in the main checkout.
+/// An old time alone proves nothing, as `mv` and `cp -p` bring files in with theirs.
 priv fn only_here(repo: Repo, path: str, hidden: Vec<str>) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { Stop } {
     if hidden.is_empty() { return [] }
     let more: Vec<str> = []
@@ -769,6 +783,8 @@ priv fn only_here(repo: Repo, path: str, hidden: Vec<str>) -> Vec<str> needs { s
     // git writes this file when it makes the worktree and never again.
     let own = git(path, ["rev-parse", "--absolute-git-dir"])?.trim()
     let born = std.sys.Fs.stat("$own/commondir") catch { std.sys.IoError { .. } => fail Stop { message: "can't tell when $path was made" } }
+    // Without it, as in a worktree shunt didn't make, no file counts as put there by shunt.
+    let filled = try { std.sys.Fs.stat("$own/$FILLED")?.modified.ns } catch { _ => 0 }
     let out: Vec<str> = []
     let left: Vec<str> = []
     for item in hidden {
@@ -788,8 +804,10 @@ priv fn only_here(repo: Repo, path: str, hidden: Vec<str>) -> Vec<str> needs { s
         }
         let same = try {
             let was = std.sys.Fs.lstat("${repo.main}/$rel")?
-            // The main checkout may have written its own since. Then only a write in the fork counts.
-            was.modified.ns == now.modified.ns && was.len == now.len || (now.modified.ns < born.modified.ns && now.modified.ns < was.modified.ns)
+            // The main checkout may have written its own since. Then it's the clone if the system last touched it while
+            // the fork was filled. Moved in later it has a later time, and in a folder that was moved in, an earlier one.
+            let cloned = now.changed.ns >= born.modified.ns && now.changed.ns <= filled
+            was.modified.ns == now.modified.ns && was.len == now.len || (cloned && now.modified.ns < born.modified.ns && now.modified.ns < was.modified.ns)
         } catch { _ => false }
         if !same { out.push(rel) }
     }

@@ -8,6 +8,8 @@ pub struct Piece {
     pub clone: u64
     /// The same for hard links of one file.
     pub file: u64
+    /// How many hard links the file has, wherever on the disk they are.
+    pub links: u64
     /// What it takes on the disk, shared or not.
     pub held: u64
     /// What comes back when this file alone goes.
@@ -20,7 +22,7 @@ priv struct Placed { piece: Piece, tree: u64 }
 
 /// For each checkout, the bytes that come back when it goes. A file with a clone in another checkout
 /// gives nothing, and neither does
-/// one with a clone elsewhere on the disk. Clones and links that all lie in one checkout count once.
+/// one with a clone or a hard link elsewhere on the disk. Clones and links that all lie in one checkout count once.
 pub fn own_bytes(trees: Vec<Vec<Piece>>) -> Vec<u64> {
     let own: Vec<u64> = []
     let all: Vec<Placed> = []
@@ -35,12 +37,20 @@ pub fn own_bytes(trees: Vec<Vec<Piece>>) -> Vec<u64> {
         let tree = all[at].tree
         let alone = true
         let files: u64 = 1
+        // Links of the file at hand that were seen.
+        let seen: u64 = 1
         let end = at + 1
         while end < all.len() && all[end].piece.clone == first.clone {
             if all[end].tree != tree { alone = false }
-            if all[end].piece.file != all[end - 1].piece.file { files = files + 1 }
+            if all[end].piece.file != all[end - 1].piece.file {
+                if seen < all[end - 1].piece.links { alone = false }
+                files = files + 1
+                seen = 0
+            }
+            seen = seen + 1
             end = end + 1
         }
+        if seen < all[end - 1].piece.links { alone = false }
         if alone { own[tree] = own[tree] + (if files == 1 { first.freed } else if first.sharers <= files { first.held } else { 0 }) }
         at = end
     }
@@ -61,8 +71,8 @@ pub shareable extern service Disk { @target(os = "macos") fn list(fd: i32, ask: 
 /// The files under `root`, but for those in `.git` and in other checkouts. It asks for a folder at a
 /// time, so it opens no file.
 priv fn pieces_in(root: str, checkouts: Vec<str>) -> Vec<Piece> needs { std.sys.Fs, std.os.Libc, Disk } {
-    // What was given, name, kind and file number. Then the size on the disk. Then what's private, the clone's number and its count.
-    let ask = Ask { count: 5, reserved: 0, common: 0x8200_0009, volume: 0, dir: 0, file: 0x4, fork: 0x1108 }
+    // What was given, name, kind and file number. Then its links and the size on the disk. Then what's private, the clone's number and its count.
+    let ask = Ask { count: 5, reserved: 0, common: 0x8200_0009, volume: 0, dir: 0, file: 0x5, fork: 0x1108 }
     let out: Vec<Piece> = []
     let room = std.bytes.Bytes.zeroed(262_144)
     let folders: Vec<str> = [root.clone()]
@@ -85,10 +95,11 @@ priv fn pieces_in(root: str, checkouts: Vec<str>) -> Vec<Piece> needs { std.sys.
                 } else if kind == 1 && std.bytes.load_u32_le(data, at + 20) == ask.fork {
                     out.push(Piece {
                         file: std.bytes.load_u64_le(data, at + 36),
-                        held: std.bytes.load_u64_le(data, at + 44),
-                        freed: std.bytes.load_u64_le(data, at + 52),
-                        clone: std.bytes.load_u64_le(data, at + 60),
-                        sharers: std.bytes.load_u32_le(data, at + 68).to_u64(),
+                        links: std.bytes.load_u32_le(data, at + 44).to_u64(),
+                        held: std.bytes.load_u64_le(data, at + 48),
+                        freed: std.bytes.load_u64_le(data, at + 56),
+                        clone: std.bytes.load_u64_le(data, at + 64),
+                        sharers: std.bytes.load_u32_le(data, at + 72).to_u64(),
                     })
                 }
                 at = at + std.bytes.load_u32_le(data, at).to_u64()
