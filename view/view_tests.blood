@@ -411,6 +411,7 @@ test "a program alone gets a question with the print that named it" {
     let repo = q.s.repo.clone() ?? ""
     t.why = .Holds
     t.busy = "sleep (42) is running in it"
+    q.s.busy.push(Busy { repo: repo.clone(), tree: t.path.clone(), word: "looking" })
     q.s.hear(.Weighed { repo, tree: t.clone(), print: ["running\t sleep (42)"], changed: "" })
     assert !t.holds() && !t.can_go()
     assert q.s.ask is .Lose { .. }
@@ -452,7 +453,7 @@ test "cleaning up is one list over all repos and one press" {
         let q = seat(size.0, size.1)
         let id = q.told("clean up", "these look done.\n[[clean $SHOP/checkout-redesign | remove | given up]]\n[[clean $SHOP/upgrade-react | remove | main has it]]\n[[clean $BILL/old-tax-rules | remove | old]]\n[[clean $SHOP/search-ranking | merge | finished]]\n[[clean /no/such | remove | x]]\n[[clean $SHOP/upgrade-react | remove | twice]]")
         let j: view Job = q.s.jobs[0]
-        assert j.answer == "these look done." && j.offers.is_empty() && j.picks.len() == 4
+        assert j.answer == "these look done.\n1 worktree Claude named can't be found, and so not listed." && j.offers.is_empty() && j.picks.len() == 4
         // Only what loses nothing is ticked and stands on top, and nothing has been asked for but what the third would lose.
         assert j.ticked() == 2 && j.picks[2].fate is .Looking && !j.picks[3].on
         q.go(.Tick(id, "$SHOP/checkout-redesign"))
@@ -514,4 +515,46 @@ test "a worktree where a program runs can't be ticked, and a list never opens a 
     q.go(.TickAll(id, true))
     assert q.s.jobs[0].picks.len() == 2 && q.s.jobs[0].picks[0].fate is .Kept && q.s.jobs[0].ticked() == 1
     assert q.s.ask is .Nothing && q.s.chosen == .Some(t.path.clone())
+}
+
+test "two lists that name the same worktree read it once, and only the one that was pressed tells what came of it" {
+    let q = seat(1240.0, 800.0)
+    let (repo, p) = ("/Users/you/code/storefront", "$SHOP/checkout-redesign")
+    let a = q.told("clean up", "[[clean $p | remove | x]]")
+    let b = q.told("clean up", "[[clean $p | remove | x]]")
+    assert q.s.out.count({ o => o is .Weigh { .. } }) == 1
+    let news: News = .Weighed { repo: repo.clone(), tree: q.s.jobs[0].picks[0].tree.clone(), print: ["x"], changed: "" }
+    q.s.hear(news.clone())
+    q.go(.TickAll(b, true))
+    q.go(.Clean(b))
+    // An answer that comes late, as when the panel asked too, ends nothing.
+    q.s.hear(news.clone())
+    assert q.s.jobs[1].picks[0].fate is .Going && q.s.work(p) == "removing"
+    q.s.hear(.Removed { repo, tree: p, line: "removed it", copy: "abc1234" })
+    assert q.s.jobs[1].picks[0].fate is .Gone && q.s.gone_from(b).contains("abc1234") && q.s.said is .None
+    assert q.s.jobs[0].picks[0].fate is .Gone && q.s.busy.is_empty()
+    q.go(.TickAll(a, true))
+    assert q.s.jobs[0].ticked() == 0
+}
+
+test "a row whose worktree went outside the window can't be ticked any more" {
+    let q = seat(1240.0, 800.0)
+    let _ = q.told("clean up", "[[clean $SHOP/upgrade-react | remove | x]]")
+    assert q.s.leads()
+    let left = [t.clone() for t in q.s.hearts[0].trees if t.branch != "upgrade-react"]
+    q.s.hear(.Read { path: "/Users/you/code/storefront", into: "main", trees: left, here: [], far: [] })
+    assert q.s.jobs[0].picks[0].fate is .Gone && !q.s.leads()
+}
+
+test "a list that asks about the worktree in the panel opens no question there" {
+    let q = seat(1240.0, 800.0)
+    let t = q.enter({ t => t.dirty > 0 })
+    let _ = q.told("clean up", "[[clean ${t.path} | remove | x]]")
+    let news: News = .Weighed { repo: "/Users/you/code/storefront", tree: t.clone(), print: ["x"], changed: "" }
+    q.s.hear(news.clone())
+    q.s.hear(news.clone())
+    assert !q.s.asks()
+    q.go(.Remove)
+    q.s.hear(news.clone())
+    assert q.s.asks()
 }

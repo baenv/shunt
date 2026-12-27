@@ -39,7 +39,7 @@ priv fn go(mut m: Model, move msg: shunt.view.Msg, move cmds: ui.Cmds<shunt.view
 /// What happens in the made-up shop: one branch conflicts with main, and Claude settles it.
 priv fn answer(mut m: Model, o: shunt.view.Order) {
     let hard = "$SHOP.shunt/search-ranking"
-    if o is .Merge { repo, tree } {
+    if o is .Merge { repo, tree, .. } {
         if tree == hard && m.app.hearts.any({ h => h.trees.any({ t => t.path == hard && t.behind > 0 }) }) {
             m.app.hear(.Refused { repo: repo.clone(), tree: tree.clone(), lines: ["not merged. nothing was changed.", "it conflicts with main in", "src/rank.ts"], fix: true })
             return

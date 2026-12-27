@@ -130,6 +130,14 @@ priv fn Mail.take(mut m: Mail) -> Option<shunt.view.Order> {
     .None
 }
 
+/// The first repo nobody has read that can be read now. One with more to do in it is read after the last of that, so
+/// that nobody waits for it meanwhile.
+fn Mail.take_unread(mut m: Mail) -> Option<str> {
+    let i = m.unread.find_index({ r => !m.busy.contains(r) && !m.orders.any({ o => repo_of(o) == r }) }) ?? return .None
+    m.reading += 1
+    try { .Some(m.unread.remove(i)?) } catch { std.NotFound { .. } => .None }
+}
+
 /// The first request to Claude.
 fn Mail.take_talk(mut m: Mail) -> Option<shunt.view.Order> {
     let i = m.orders.find_index({ o => o is .Ask { .. } | .Mend { .. } }) ?? return .None
@@ -168,7 +176,7 @@ priv fn hand(mail: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.
             continue
         }
         // Nothing asked for: help the search along.
-        let unread = at_mail<Option<str>>(mail, |mut m: Mail| { let n = m.unread.pop() catch { std.NotFound { .. } => return .None }; m.reading += 1; .Some(n) })
+        let unread = at_mail<Option<str>>(mail, |mut m: Mail| m.take_unread())
         if unread is .Some(path) {
             let _ = tell_repo(mail, path, false, true)
             at_mail<()>(mail, |mut m: Mail| { m.reading -= 1 })
@@ -180,7 +188,7 @@ priv fn hand(mail: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.
 fn obey(o: shunt.view.Order) -> Vec<shunt.view.News> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
     match o {
         .Make { repo, name } => make(repo, name),
-        .Merge { repo, tree } => [merge(repo, tree)],
+        .Merge { repo, tree, seen } => [merge(repo, tree, seen)],
         .Weigh { repo, tree } => [weigh(repo, tree, "")],
         .Remove { repo, tree, seen } => { let n = remove(repo, tree, seen); if n is .Refused { .. } { [read_repo(repo, false), n] } else { [n] } },
         .Sweep { repo, trees } => [sweep(repo, trees)],
@@ -233,8 +241,8 @@ priv fn make(repo: str, name: str) -> Vec<shunt.view.News> needs { std.sys.Clock
     [read_repo(repo, true), .Made { repo: repo.clone(), tree: made.path.clone(), line }]
 }
 
-priv fn merge(at: str, tree: str) -> shunt.view.News needs { std.sys.Fs, std.sys.Process } {
-    let line = try { shunt.merge_at(shunt.open_repo_at(at)?, tree)? } catch { shunt.Stop { message } => {
+priv fn merge(at: str, tree: str, seen: Option<(str, str)>) -> shunt.view.News needs { std.sys.Fs, std.sys.Process } {
+    let line = try { shunt.merge_at(shunt.open_repo_at(at)?, tree, seen)? } catch { shunt.Stop { message } => {
         let clash = try { shunt.clashes_at(shunt.open_repo_at(at)?, tree)? } catch { shunt.Stop { .. } => [] }
         let into = try { shunt.into_of(shunt.open_repo_at(at)?) } catch { shunt.Stop { .. } => "main" }
         // Uncommitted files come before a conflict, so a conflict is only the reason when git's words say so.

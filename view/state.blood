@@ -72,7 +72,8 @@ fn Heart.large(h: Heart) -> bool { h.broken() || !h.trees.is_empty() }
     /// Read this repo now and again until `Shut`.
     Open(str), Shut
     Make { repo: str, name: str }
-    Merge { repo: str, tree: str }
+    /// With `seen`, only that commit, and only into that branch: what the person was shown.
+    Merge { repo: str, tree: str, seen: Option<(str, str)> }
     /// Read a worktree with a print of all that removing it would lose.
     Weigh { repo: str, tree: str }
     /// Without `seen` only if nothing is lost. With the print the person was shown, only if it's still the same.
@@ -281,10 +282,10 @@ priv fn arrange(old: Vec<Tree>, move new: Vec<Tree>) -> Vec<Tree> {
 /// Takes in what the app has to tell. What a list asked for is told in its rows, and nowhere else.
 pub fn State.hear(mut s: State, move n: News) {
     let was = s.said.clone()
-    // The panel may have asked about the same worktree.
-    let asked = if n is .Weighed { tree, .. } { s.work(tree.path) == "looking" } else { false }
     let mine = s.settle(n)
-    s.take_in(move n, mine && !asked)
+    // A question opens for the panel that asked, or when its removal found something new.
+    let asked = if n is .Weighed { tree, changed, .. } { s.work(tree.path) == "looking" || !changed.is_empty() && !mine } else { false }
+    s.take_in(move n, !asked)
     if mine { s.said = was }
 }
 
@@ -343,7 +344,8 @@ priv fn State.take_in(mut s: State, move n: News, quiet: bool) {
             }
         }
         .Weighed { repo, tree, print, changed } => {
-            s.free(tree.path)
+            // A list may have asked too, and its answer ends nothing else that is going on there.
+            if s.work(tree.path) == "looking" || !changed.is_empty() { s.free(tree.path) }
             let i = s.index(repo) ?? return
             if s.hearts[i].trees.find_index({ t => t.path == tree.path }) is .Some(k) { let own = s.hearts[i].trees[k].own; s.hearts[i].trees[k] = tree.clone(); s.hearts[i].trees[k].own = own }
             // The person may have gone on to another one meanwhile.
@@ -533,7 +535,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.wrong = ""
             s.out.push(.Make { repo, name })
         }
-        .Merge => if s.start("merging") is .Some(q) { s.out.push(.Merge { repo: q.0.clone(), tree: q.1.clone() }) }
+        .Merge => if s.start("merging") is .Some(q) { s.out.push(.Merge { repo: q.0.clone(), tree: q.1.clone(), seen: .None }) }
         .Remove => {
             let (h, i) = (s.page() ?? return move cmds, s.open() ?? return move cmds)
             let t: Tree = s.hearts[h].trees[i].clone()

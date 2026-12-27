@@ -103,7 +103,7 @@ test "files in the way are committed alone, and then nothing is in the way" {
         match news[1] { .Told { said, .. } => { assert said is .Saved }, _ => { assert false } }
         assert sh("git -C '$shop' status --porcelain; git -C '$shop' log -1 --format=%s") == " M other\n?? new\nSay the same\n"
         assert mended(claude, shop, path).any { s => s is .Offer { deed: .Merge(_), .. } }
-        assert obey(.Merge { repo: shop.clone(), tree: path.clone() })[0] is .Merged { .. }
+        assert obey(.Merge { repo: shop.clone(), tree: path.clone(), seen: .None })[0] is .Merged { .. }
         let _ = sh("rm -rf '$base'")
     }
 }

@@ -748,8 +748,13 @@ priv fn remove_at(repo: Repo, path: str, seen: Option<Vec<str>>, names: Vec<str>
     take_away(repo, fork, false, print, false)?
 }
 
-/// Merges the worktree at `path` into the main checkout. Returns what it did. The worktree stays.
-pub fn merge_at(repo: Repo, path: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+/// Merges the worktree at `path` into the main checkout. Returns what it did. The worktree stays. With `seen`, only the
+/// commit that starts with its first part, and only into the branch in its second.
+pub fn merge_at(repo: Repo, path: str, seen: Option<(str, str)>) -> str needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    if seen is .Some(q) {
+        if !tree_at(repo, path)?.head.starts_with(q.0) { fail Stop { message: "its last commit was ${q.0} when you looked, and now it's another one" } }
+        if into_of(repo) != q.1 { fail Stop { message: "the main checkout had ${q.1} open when you looked, and now it's ${into_of(repo)}" } }
+    }
     merge_in(repo, look(repo, tree_at(repo, path)?)?, leaf(path))?
 }
 

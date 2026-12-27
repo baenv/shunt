@@ -75,7 +75,7 @@ test "make, merge and remove do what the command does" {
         let path = fork_with_work(shop, "b")
         let t = tree_in(shop, path) ?? { assert false; return }
         assert t.alone == 1 && t.ahead == 1 && t.holds() && !t.can_go()
-        match obey(.Merge { repo: shop.clone(), tree: path.clone() })[0] {
+        match obey(.Merge { repo: shop.clone(), tree: path.clone(), seen: .None })[0] {
             .Merged { stays, line, copy, .. } => { assert stays.is_empty() && line.contains("merged b into main") && line.contains("and its branch") && copy.len() == 7 },
             _ => { assert false },
         }
@@ -84,7 +84,7 @@ test "make, merge and remove do what the command does" {
         // A worktree that holds an ignored file only it has is merged and stays.
         let c = fork_with_work(shop, "c")
         let _ = sh("echo x >'$c/run.keep'")
-        match obey(.Merge { repo: shop.clone(), tree: c.clone() })[0] { .Merged { stays, .. } => { assert stays.contains("run.keep") }, _ => { assert false } }
+        match obey(.Merge { repo: shop.clone(), tree: c.clone(), seen: .None })[0] { .Merged { stays, .. } => { assert stays.contains("run.keep") }, _ => { assert false } }
         assert sh("cat '$c/run.keep' '$shop/c'") == "x\nc\n"
         let _ = sh("rm -rf '$base'")
     }
@@ -96,7 +96,7 @@ test "a conflict changes nothing and names the files" {
         let shop = "$base/shop"
         let path = fork_with_work(shop, "a")
         let _ = sh("cd '$path' && echo mine >note && git commit -qam mine; cd '$shop' && echo yours >note && git commit -qam yours")
-        match obey(.Merge { repo: shop.clone(), tree: path.clone() })[0] {
+        match obey(.Merge { repo: shop.clone(), tree: path.clone(), seen: .None })[0] {
             .Refused { lines, fix, .. } => { assert fix && lines.contains("note") && lines[0].contains("nothing was changed") },
             _ => { assert false },
         }
@@ -274,4 +274,30 @@ test "one press cleans up in several repos, and what holds more than the list sa
         assert sh("ls '$till'") == "note\nready\n"
         let _ = sh("rm -rf '$base'")
     }
+}
+
+test "a merge the person was shown goes with that commit into that branch, or not at all" {
+    provide { std.os.Libc, std.tasks.PoolTasks, std.sys.Host } {
+        let base = set_up("repo shop")
+        let shop = "$base/shop"
+        let path = fork_with_work(shop, "a")
+        let head = (tree_in(shop, path) ?? { assert false; return }).head
+        let seen: shunt.view.Order = .Merge { repo: shop.clone(), tree: path.clone(), seen: .Some((head.clone(), "main")) }
+        let _ = sh("git -C '$shop' checkout -q -b release")
+        assert obey(seen)[0] is .Refused { .. }
+        let _ = sh("git -C '$shop' checkout -q main; cd '$path' && echo half >half && git add half && git commit -qm half")
+        assert obey(seen)[0] is .Refused { .. }
+        assert sh("git -C '$shop' log --format=%s main; git -C '$shop' log --format=%s release") == "one\none\n"
+        let _ = sh("git -C '$path' reset -q --hard HEAD~1")
+        assert obey(seen)[0] is .Merged { .. }
+        let _ = sh("rm -rf '$base'")
+    }
+}
+
+test "a repo with more to do in it is read after that, and holds up no other" {
+    let m = Mail { unread: ["/a", "/b", "/c"], busy: ["/a"], orders: [.Weigh { repo: "/b", tree: "/b/x" }] }
+    assert m.take_unread() == .Some("/c") && m.reading == 1
+    assert m.take_unread() is .None && m.reading == 1 && m.unread.len() == 2
+    m.busy = []
+    assert m.take_unread() == .Some("/a")
 }

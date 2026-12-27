@@ -95,10 +95,10 @@ priv fn State.found(s: State, repo: str, name: str) -> Option<(u64, u64)> {
     if hits.len() == 1 { .Some(hits[0]) } else { .None }
 }
 
-/// Adds the row that `[[clean PATH | remove or merge | WHY]]` stands for. Nothing for a worktree that isn't there.
+/// Adds the row that `[[clean PATH | remove or merge | WHY]]` stands for. One that isn't there is only counted.
 fn State.pick(mut s: State, j: u64, rest: str) {
     let parts = [std.text.trim(x) for x in std.text.split(rest, "|")]
-    let at = s.found(s.jobs[j].repo, parts[0]) ?? return
+    let at = s.found(s.jobs[j].repo, parts[0]) ?? { s.jobs[j].missed += 1; return }
     let t = s.hearts[at.0].trees[at.1].clone()
     if s.jobs[j].picks.any({ q => q.tree.path == t.path }) { return }
     // What main has already isn't merged again.
@@ -116,7 +116,10 @@ fn State.weigh_picks(mut s: State, j: u64) {
     let all = std.mem.replace<Vec<Pick>>(mut s.jobs[j].picks, [])
     for q in all { if q.on { s.jobs[j].picks.push(q.clone()) } }
     for q in all { if !q.on { s.jobs[j].picks.push(q.clone()) } }
-    for q in s.jobs[j].picks { if q.fate is .Looking { s.out.push(.Weigh { repo: q.repo.clone(), tree: q.tree.path.clone() }) } }
+    // What another list is waiting for already is read once, for both.
+    let asked: Vec<str> = []
+    for i in 0..s.jobs.len() { if i != j && !s.jobs[i].busy() { for q in s.jobs[i].picks { if q.fate is .Looking { asked.push(q.tree.path.clone()) } } } }
+    for q in s.jobs[j].picks { if q.fate is .Looking && !asked.contains(q.tree.path) { s.out.push(.Weigh { repo: q.repo.clone(), tree: q.tree.path.clone() }) } }
 }
 
 fn State.tick(mut s: State, id: u64, tree: str) {
@@ -140,7 +143,7 @@ fn State.clean(mut s: State, id: u64) {
         s.jobs[j].picks[k].fate = .Going
         s.jobs[j].picks[k].note = ""
         s.busy.push(Busy { repo: q.repo.clone(), tree: q.tree.path.clone(), word: if merges { "merging" } else { "removing" } })
-        s.out.push(if merges { .Merge { repo: q.repo.clone(), tree: q.tree.path.clone() } } else { .Remove { repo: q.repo.clone(), tree: q.tree.path.clone(), seen: q.print.clone() } })
+        s.out.push(if merges { .Merge { repo: q.repo.clone(), tree: q.tree.path.clone(), seen: .Some((q.tree.head.clone(), q.into.clone())) } } else { .Remove { repo: q.repo.clone(), tree: q.tree.path.clone(), seen: q.print.clone() } })
     } }
 }
 
@@ -155,6 +158,17 @@ fn State.settle(mut s: State, n: News) -> bool {
     let mine = false
     for j in 0..s.jobs.len() { for k in 0..s.jobs[j].picks.len() {
         let (path, fate) = (s.jobs[j].picks[k].tree.path.clone(), s.jobs[j].picks[k].fate)
+        // It went by another way, so there is nothing left to tick.
+        if fate is .Open {
+            let went = match n {
+                .Removed { tree, .. } => tree == path
+                .Merged { tree, stays, .. } => tree == path && stays.is_empty()
+                .Swept { gone, .. } => gone.contains(path)
+                .Read { path: repo, trees, .. } => repo == s.jobs[j].picks[k].repo && !trees.any({ t => t.path == path })
+                _ => false
+            }
+            if went { s.jobs[j].picks[k].fate = .Gone; s.jobs[j].picks[k].on = false; s.jobs[j].picks[k].note = "it went another way."; s.jobs[j].picks[k].copy = s.jobs[j].picks[k].tree.head.clone() }
+        }
         if !(fate is .Going | .Looking) { continue }
         match n {
             .Removed { tree, line, copy, .. } => if tree == path { s.jobs[j].picks[k].fate = .Gone; s.jobs[j].picks[k].note = line.clone(); s.jobs[j].picks[k].copy = copy.clone(); mine = true }
@@ -165,12 +179,12 @@ fn State.settle(mut s: State, n: News) -> bool {
                 mine = true
             }
             .Refused { tree, lines, .. } => if tree == path { s.jobs[j].picks[k].fate = .Kept; s.jobs[j].picks[k].on = false; s.jobs[j].picks[k].note = std.text.join(lines, " "); mine = true }
-            .Weighed { tree, print, changed, .. } => if tree.path == path {
+            .Weighed { tree, print, changed, .. } => if tree.path == path && (fate is .Looking || !changed.is_empty()) {
                 // It comes back from a removal when something changed, and then it has to be ticked again.
                 let bar = if !tree.bars.is_empty() { std.text.trim(tree.bars.lines()[0].clone()) } else if !tree.busy.is_empty() { "${tree.busy}." } else { "" }
                 s.jobs[j].picks[k].fate = if bar.is_empty() { .Open } else { .Kept }
                 s.jobs[j].picks[k].on = false
-                s.jobs[j].picks[k].note = if !bar.is_empty() { bar } else if fate is .Going { "kept, as this changed: $changed." } else { "" }
+                s.jobs[j].picks[k].note = if !bar.is_empty() { bar } else if !changed.is_empty() { "kept, as this changed: $changed." } else { "" }
                 s.jobs[j].picks[k].tree = tree.clone()
                 s.jobs[j].picks[k].print = .Some([l.clone() for l in print])
                 mine = true

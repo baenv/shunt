@@ -62,7 +62,7 @@ pub fn State.pretend(s: State, o: Order) -> Option<News> {
             trees.push(move t)
             .Some(.Read { path: repo.clone(), into: h.into.clone(), trees, here: [], far: [] })
         }
-        .Merge { repo, tree } => {
+        .Merge { repo, tree, .. } => {
             let h: view Heart = s.hearts[s.index(repo) ?? return .None]
             let t: view Tree = h.trees[h.trees.find_index({ t => t.path == tree }) ?? return .None]
             .Some(.Merged { repo: repo.clone(), tree: tree.clone(), line: "merged ${t.name()} into ${h.into}, removed it and its branch.", stays: if t.only > 0 { "it holds ignored files" } else { "" }, copy: t.head.clone() })

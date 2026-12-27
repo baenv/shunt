@@ -61,6 +61,8 @@ struct Job {
     offers: Vec<Offer> = []
     /// What to clean up, when that was asked.
     picks: Vec<Pick> = []
+    /// How many of those Claude named aren't there.
+    missed: u64 = 0
     /// One of the offers was taken.
     used: bool = false
     /// Go on to resolve this worktree when it's done.
@@ -363,6 +365,7 @@ fn State.told(mut s: State, id: u64, said: Said) {
         .End { ok, words } => {
             let stopped = s.jobs[j].step == "stopping" && !ok
             s.jobs[j].stage = if stopped { .Stopped } else if ok { .Done } else { .Failed }
+            if ok && s.jobs[j].missed > 0 { s.jobs[j].answer = std.text.trim("${s.jobs[j].answer}\n${count(s.jobs[j].missed, "worktree", "worktrees")} Claude named can't be found, and so not listed.") }
             if ok { s.weigh_picks(j) } else { s.jobs[j].offers = []; s.jobs[j].picks = [] }
             if stopped { s.jobs[j].answer = "stopped. nothing was changed." }
             else if !words.is_empty() { s.jobs[j].answer = if s.jobs[j].answer.is_empty() { words.clone() } else { "${s.jobs[j].answer}\n$words" } }
