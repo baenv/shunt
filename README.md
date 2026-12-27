@@ -20,10 +20,10 @@ a new git worktree has your code and nothing else: no `node_modules`, no `target
 | disk | heavy folders in a new worktree |
 |---|---|
 | APFS (macOS) | shared |
-| btrfs (Linux) | shared |
-| ext4 (most Linux, WSL2 by default) | left out. `--copy` copies them in full |
+| btrfs, XFS (Linux) | shared |
+| ext4 (most Linux, WSL2 by default) | left out. `--copy` copies them in full, or [add a disk that shares](#on-ext4-and-wsl2) |
 
-**early.** written in [Blood](https://blood-lang.org) 0.0.21, which is pre-alpha. tried on one Mac. also tested on Linux: 0.1.0 on ext4 and btrfs, this one on Ubuntu 24.04 for arm64.
+**early.** written in [Blood](https://blood-lang.org) 0.0.21, which is pre-alpha. tried on one Mac. also tested on Ubuntu 24.04 for arm64, on ext4, btrfs and XFS.
 
 ## install
 
@@ -34,6 +34,19 @@ mkdir -p ~/.local/bin && ln -s "$PWD/shunt" ~/.local/bin/shunt
 ```
 
 needs [Blood](https://blood-lang.org), git 2.38 or newer (2.43 to see squashes), and `~/.local/bin` on your `PATH`.
+
+## on ext4 and WSL2
+
+ext4 has no way to share files between folders. an XFS disk in a file does, and WSL2's kernel has XFS built in. you need `xfsprogs`.
+
+```sh
+truncate -s 100G ~/forks.img && mkfs.xfs ~/forks.img    # takes space only as you fill it
+mkdir -p ~/forks
+echo "$HOME/forks.img $HOME/forks xfs loop,discard 0 0" | sudo tee -a /etc/fstab
+sudo mount ~/forks && sudo chown "$USER" ~/forks
+```
+
+clone your repo into `~/forks` and build it there. its forks land beside it, on the same disk, and start built. pick a size below your free space. tried on Ubuntu 24.04, not yet on WSL2 itself.
 
 ## use it
 
@@ -117,7 +130,7 @@ git config --add shunt.rebuilt NAME
 
 ## what it can't do
 
-- share files on ext4. there it leaves heavy folders out, and `--copy` copies them in full.
+- share files on ext4. there it leaves heavy folders out, and `--copy` copies them in full. [a way around it](#on-ext4-and-wsl2).
 - measure sizes on Linux.
 - bring a Python venv along: its scripts keep the old path. make a new one.
 - see every program. one of root or another user shows only if its command line names the fork. a container that mounts it doesn't, nor an editor other than VS Code and its kin with no file open.
