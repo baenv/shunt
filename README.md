@@ -40,13 +40,14 @@ needs [Blood](https://blood-lang.org), git 2.38 or newer (2.43 to see squashes),
 ext4 has no way to share files between folders. an XFS disk in a file does, and WSL2's kernel has XFS built in. you need `xfsprogs`.
 
 ```sh
-truncate -s 100G ~/forks.img && mkfs.xfs ~/forks.img    # takes space only as you fill it
+# takes space only as you fill it
+[ -e ~/forks.img ] || { truncate -s 100G ~/forks.new && mkfs.xfs ~/forks.new && mv ~/forks.new ~/forks.img; }
 mkdir -p ~/forks
-echo "$HOME/forks.img $HOME/forks xfs loop,discard 0 0" | sudo tee -a /etc/fstab
-sudo mount ~/forks && sudo chown "$USER" ~/forks
+grep -qF "$HOME/forks.img " /etc/fstab || echo "$HOME/forks.img $HOME/forks xfs loop,discard,nofail 0 0" | sudo tee -a /etc/fstab
+mountpoint -q ~/forks || sudo mount ~/forks && sudo chown "$USER" ~/forks
 ```
 
-clone your repo into `~/forks` and build it there. its forks land beside it, on the same disk, and start built. pick a size below your free space. tried on Ubuntu 24.04, not yet on WSL2 itself.
+a second run changes nothing. clone your repo into `~/forks` and build it there. its forks land beside it, on the same disk, and start built. pick a size below your free space. tried on Ubuntu 24.04, not yet on WSL2 itself.
 
 ## use it
 
