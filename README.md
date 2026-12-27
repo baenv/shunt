@@ -15,6 +15,14 @@ a new git worktree has your code and nothing else: no `node_modules`, no `target
 **nothing lost.** it refuses to remove a worktree that holds work you have nowhere else.<br>
 **a map.** which ones hold work, which can go, and what you get back.
 
+**it needs a disk that can share files:**
+
+| disk | heavy folders in a new worktree |
+|---|---|
+| APFS (macOS) | shared |
+| btrfs (Linux) | shared |
+| ext4 (most Linux, WSL2 by default) | left out. `--copy` copies them in full |
+
 **early.** written in [Blood](https://blood-lang.org) 0.0.21, which is pre-alpha. tried on one Mac. also tested on Linux: 0.1.0 on ext4 and btrfs, this one on Ubuntu 24.04 for arm64.
 
 ## install
